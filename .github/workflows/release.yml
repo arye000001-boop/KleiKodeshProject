@@ -133,10 +133,9 @@ jobs:
         run: choco install vstor2010 -y --no-progress
 
       - name: hb-mirror.json
-        continue-on-error: true   # fork: no HB_MIRROR_JSON secret
         shell: pwsh
         env:
-          HB_MIRROR_JSON: ${{ secrets.HB_MIRROR_JSON }}
+          HB_MIRROR_JSON: ${{ secrets.HB_MIRROR_JSON || '{"publicMirrorUrlFormat":""}' }}   # fork: empty mirror when no secret
         # The bucket settings ship sealed with a per-release key compiled into the service exe.
         run: ./Build/seal-hb-mirror.ps1
 
