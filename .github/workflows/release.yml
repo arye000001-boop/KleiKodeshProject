@@ -12,8 +12,6 @@
 name: Release
 
 on:
-  schedule:
-    - cron: "0 9 * * *"     # ~11:00-12:00 Israel; the gate job decides
   workflow_dispatch:
     inputs:
       bump:
@@ -53,6 +51,7 @@ jobs:
           go() { echo "go=$1" >> "$GITHUB_OUTPUT"; echo "$2"; exit 0; }
           last=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 200 --exclude-drafts --json tagName,publishedAt --jq '[.[] | select(.tagName | test("^v[0-9]+([.][0-9]+)+$"))] | sort_by(.tagName | ltrimstr("v") | split(".") | map(tonumber)) | last')   # highest version, not newest date
           tag=$(jq -r .tagName <<<"$last")
+          if [ -z "$tag" ] || [ "$tag" = null ]; then tag=v11.1.0; fi   # fork: no releases yet
           echo "last=$tag" >> "$GITHUB_OUTPUT"
           if [ "$SCHEDULED" != true ]; then go true "manual run"; fi
 
@@ -84,7 +83,7 @@ jobs:
   # No notes = no release.
   plan:
     needs: gate
-    if: needs.gate.outputs.go == 'true' && needs.gate.outputs.renew != 'true'
+    if: false   # fork: no Gemini key
     # A test run still builds when Gemini is down (patch version, no notes).
     continue-on-error: ${{ inputs.test == true }}
     runs-on: ubuntu-latest
@@ -112,7 +111,7 @@ jobs:
   release:
     needs: [gate, plan]
     # A renewal release skips Gemini, so `plan` is skipped then.
-    if: always() && needs.gate.outputs.go == 'true' && (needs.plan.result == 'success' || needs.gate.outputs.renew == 'true' || inputs.test)
+    if: always() && needs.gate.outputs.go == 'true'
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -134,6 +133,7 @@ jobs:
         run: choco install vstor2010 -y --no-progress
 
       - name: hb-mirror.json
+        continue-on-error: true   # fork: no HB_MIRROR_JSON secret
         shell: pwsh
         env:
           HB_MIRROR_JSON: ${{ secrets.HB_MIRROR_JSON }}
@@ -148,8 +148,8 @@ jobs:
         run: ./Build/seal-dicta-key.ps1
 
       - uses: actions/download-artifact@v8
-        if: needs.gate.outputs.renew != 'true'
-        continue-on-error: ${{ inputs.test == true }}   # no notes when Gemini was down
+        if: false
+        continue-on-error: true   # no notes when Gemini was down
         with:
           name: release-notes
 
@@ -207,7 +207,7 @@ jobs:
           if (Test-Path release-notes.json) {
             ./.github/scripts/notes-to-markdown.ps1 -Json release-notes.json -Out release-notes.md
           } else {
-            Set-Content release-notes.md 'Renewal release: the add-in signing certificate is renewed. No other changes.' -Encoding utf8
+            Set-Content release-notes.md 'Fork build of master (includes 45db237b: books open again with an older Otzaria notes file, fixes no such column pdf_page).' -Encoding utf8
           }
 
       - name: Keep the files (test run)
