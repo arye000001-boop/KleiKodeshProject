@@ -175,7 +175,19 @@ jobs:
         shell: pwsh
         run: |
           $notes = if (Test-Path release-notes.json) { 'release-notes.json' } else { '' }
-          ./Build/build.ps1 -Version '${{ steps.version.outputs.version }}' -Notes $notes
+          ./Build/build.ps1 -Version '${{ steps.version.outputs.version }}' -Notes $notes *>&1 | Tee-Object -FilePath $env:RUNNER_TEMP/build.log
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not $?) { exit 1 }
+
+      - name: Build diagnostics (fork)
+        if: failure()
+        shell: pwsh
+        run: |
+          $log = Get-Content $env:RUNNER_TEMP/build.log -ErrorAction SilentlyContinue
+          $errs = @($log | Select-String -Pattern 'error|exception|failed|Missing|cannot|not found' -SimpleMatch:$false | Select-Object -Last 25 | ForEach-Object { $_.Line.Trim() })
+          $tail = @($log | Select-Object -Last 25)
+          $msg = 'ERRORS:%0A' + (($errs -join '%0A') -replace '\r','') + '%0A---TAIL:%0A' + (($tail -join '%0A') -replace '\r','')
+          Write-Host "::error title=build-diagnostics::$($msg.Substring(0,[Math]::Min($msg.Length,3800)))"
 
       # The build wrote THIRD-PARTY-NOTICES.txt into the app (build.ps1 fails without it);
       # print what it lists and anything it could not list.
