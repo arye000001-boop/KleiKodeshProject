@@ -3,7 +3,7 @@ import { useTabFindBar } from '@/composables/useTabFindBar'
 import { useUiChromeVisibility } from '@/composables/useUiChromeVisibility'
 import { useEventListener } from '@vueuse/core'
 import { useWorkspaceDisplayRef } from '@/composables/useWorkspaceDisplayRef'
-import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, nextTick, ref, watch, onMounted, onBeforeUnmount, useTemplateRef } from 'vue'
 import { storeToRefs } from 'pinia'
 import ReadingSearchBar from '@/components/ReadingSearchBar.vue'
 import { useBookViewStore } from '@/stores/bookViewStore'
@@ -170,6 +170,7 @@ const pdfOcrStore = usePdfOcrStore()
 // Editing bar: shown by the toolbar's edit toggle; hiding it leaves the active editor.
 const editing = usePdfEditing(pdf)
 const editBarVisible = ref(false)
+const editBar = useTemplateRef<InstanceType<typeof PdfEditToolbar>>('editBar')
 // Notes: speech bubbles on the pages, saved in the file as sticky notes (usePdfNotes).
 const notes = usePdfNotes(pdf, container)
 /** "Add note" (main toolbar, Alt+N, the more menu): note mode on / off - a click on a page places one. */
@@ -743,7 +744,9 @@ const contextMenu = usePdfReaderContextMenu(container, contextMenuRef, {
   searchInLibrary: (q) => paneNavigation.openBookTarget({ route: '/search', title: t('bookView.copy.searchTabTitle', { query: q }), searchQuery: q }),
   searchInCatalog: (q) => useHostSearchStore().openCatalogSearch(q),
   noteAtSelection: notes.noteAtSelection,
+  noteAtPoint: notes.noteAtPoint,
   highlightSelection: highlightFromMenu,
+  addBookmark: () => addBookmark(),
   deleteHighlightsAt,
 })
 // Add a bookmark at the current place (toolbar button, Ctrl+Shift+D): the app's dropdown
@@ -809,7 +812,9 @@ usePdfReaderShortcuts(root, container, pdf, {
   copyIntoWord: () => contextMenu.copyIntoWord(),
   searchSelection: () => contextMenu.searchSelection(),
   toggleEdit: toggleEditBar,
-  closeEditBar: () => (editBarVisible.value && editing.mode.value === AnnotationEditorType.NONE ? (toggleEditBar(), true) : false),
+  // Esc: the bar's own step back first (panel, then section); on the main tools it closes.
+  closeEditBar: () =>
+    editBar.value?.back() || (editBarVisible.value && editing.mode.value === AnnotationEditorType.NONE ? (toggleEditBar(), true) : false),
   editVisible: () => editBarVisible.value,
   editTool: (tool) => {
     if (tool === 'image') editing.addImage()
@@ -970,7 +975,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
         />
     </ReaderSideBar>
     <div ref="bodyEl" class="pdf-reader-body" tabindex="-1">
-      <PdfEditToolbar v-if="editBarVisible" :editing="editing" :regions="regionTools" @close="toggleEditBar" />
+      <PdfEditToolbar v-if="editBarVisible" ref="editBar" :editing="editing" :regions="regionTools" />
       <PdfEditDialogs :managers="pdf.editManagers" :scroller="pdf.viewer.value?.container ?? null" />
       <PdfNotesOverlay :notes="notes" :area="root" />
       <ReadingSearchBar
@@ -994,7 +999,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
       <div
         ref="container"
         class="pdf-reader-scroller"
-        :class="{ 'hand-tool': handTool.enabled.value, grabbing: handTool.dragging.value, 'ocr-mode': ocr.isActive.value, 'ocr-drawing': ocr.isDrawing.value, 'ocr-text-only': (ocr.isBarOpen.value || ocr.isActive.value) && pdfOcrStore.textOnly, 'ocr-text-font': (ocr.isBarOpen.value || ocr.isActive.value) && pdfOcrStore.textOnly && !!pdfOcrStore.textFont }"
+        :class="{ 'hand-tool': handTool.enabled.value, grabbing: handTool.dragging.value, 'ocr-mode': ocr.isActive.value, 'ocr-drawing': ocr.isDrawing.value, 'ocr-text-only': pdfOcrStore.textOnly, 'ocr-text-font': pdfOcrStore.textOnly && !!pdfOcrStore.textFont }"
         :style="pdfOcrStore.textFont ? { '--ocr-text-font': pdfOcrStore.textFont } : undefined"
         tabindex="-1"
       >
@@ -1022,14 +1027,12 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
       @rerun="ocr.rerunWithForce"
       @update:script="pdfOcrStore.setScript"
     />
-    <ContextMenu ref="contextMenuRef" :items="contextMenu.items.value" />
+    <ContextMenu ref="contextMenuRef" :items="contextMenu.items.value" pin-buttons />
     <SelectionToolbar
       :container="container"
-      :items="contextMenu.items.value"
       :menu="contextMenuRef"
       :is-blocked="() => ocr.isActive.value || editing.mode.value !== AnnotationEditorType.NONE"
       :prepare="contextMenu.prepareForSelection"
-      :max-buttons="5"
     />
     <PdfPasswordDialog
       v-if="pdf.passwordRequest.value"
@@ -1118,7 +1121,7 @@ function toggleSideMode(mode: PdfSideMode, closeAnyMode = false) {
   cursor: crosshair;
   user-select: none;
 }
-/* "Text layer only" (the OCR window): the page images are hidden and the text layer, normally clear
+/* "Text layer only" (set in the OCR window, stays on after it closes): the page images are hidden and the text layer, normally clear
    over them, is drawn in colour (in the chosen font, if one is set). */
 .pdf-reader-scroller.ocr-text-only :deep(.canvasWrapper canvas) {
   visibility: hidden;

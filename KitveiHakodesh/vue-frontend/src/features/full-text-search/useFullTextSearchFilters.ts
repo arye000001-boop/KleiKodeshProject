@@ -1,7 +1,7 @@
 import { t } from '@/i18n'
-import { OPENS_ALWAYS_IN_NEW_TAB } from '@/composables/useOpenInNewTab'
+import { searchResultOpensNewTab } from '@/composables/useOpenInNewTab'
 import { computed, ref, shallowRef, watch } from 'vue'
-import { filterBooksBySelection, getLinePosition } from '@/webview-host/seforimApi'
+import { filterBooksBySelection, getLinePosition, type BookSelectionRule, type BookCategoryChain } from '@/webview-host/seforimApi'
 import { usePaneNavigation } from '@/composables/usePaneNavigation'
 import { useTabStore } from '@/stores/tabStore'
 import { useCatalogFilter } from './useCatalogFilter'
@@ -24,6 +24,16 @@ export function parseSearchQuery(raw: string): { term: string; atFilters: string
   const term = parts[0] ?? ''
   const atFilters = parts.slice(1).filter((p) => p.length > 0)
   return { term, atFilters }
+}
+
+/** One search stream's books, as useFullTextSearch feeds them to the filter (streamBooks). */
+export interface StreamBooks {
+  /** A hits frame arrived (before the results are published). */
+  hits(hits: readonly FullTextSearchResult[]): void
+  /** A follow-up frame's chains (FtsStreamChunk.BookChains). */
+  chains(rows: readonly BookCategoryChain[] | null | undefined): void
+  /** The stream stopped (done, error, cancel). */
+  end(): void
 }
 
 export function useFullTextSearchFilters(
@@ -163,6 +173,32 @@ export function useFullTextSearchFilters(
     if (generation !== verdictGeneration) return
     for (const id of ids) { pendingVerdicts.delete(id); verdicts.set(id, kept.has(id)) }
     if (pendingVerdicts.size === 0) foldResults()
+  }
+
+  /**
+   * One search stream's books, fed as its frames arrive (useFullTextSearch): each hits frame's
+   * books are KNOWN to pass the selection the stream was run under (Core searched only them), so
+   * while that is still the current selection they get their verdict here - no
+   * filterBooksBySelection round trip for streamed books. Their category chains come on the
+   * stream's follow-up frames (useCatalogFilter.streamChains). Held results being narrowed still
+   * ask Core (fetchVerdicts).
+   */
+  function streamBooks(streamRules: readonly BookSelectionRule[]): StreamBooks {
+    const rulesKey = JSON.stringify(streamRules)
+    const generation = verdictGeneration
+    const chains = catalog.streamChains()
+    return {
+      hits(hits) {
+        const books = new Set<number>()
+        for (const hit of hits) books.add(sourceBookOf(hit.bookId))
+        chains.expect(books)
+        // Only while the stream's selection is still the one shown (a change clears verdicts).
+        if (!hasRules() || generation !== verdictGeneration || JSON.stringify(catalog.coreRules()) !== rulesKey) return
+        for (const book of books) if (!pendingVerdicts.has(book)) verdicts.set(book, true)
+      },
+      chains: (rows) => chains.provide(rows),
+      end: () => chains.end(),
+    }
   }
 
   /** Adds the hits in raw[from..) to the per-book tallies (a fresh Map, counts carried over). */
@@ -419,8 +455,9 @@ export function useFullTextSearchFilters(
   }
 
   async function handleResultClick(result: FullTextSearchResult, openInNewTab = false) {
-    // FTS results always open their own tab in the desktop app (OPENS_ALWAYS_IN_NEW_TAB).
-    openInNewTab ||= OPENS_ALWAYS_IN_NEW_TAB || !!paneNavigation.opensNewTabs
+    // The search bar's toggle picks a plain click's tab, Ctrl/middle-click the other (searchResultOpensNewTab) - in the side
+    // panel too, where the current tab is the main area's active tab (openTargetTabId).
+    openInNewTab = searchResultOpensNewTab(openInNewTab)
     try {
       // In place, the tab to navigate is the one active NOW: the lookup below awaits,
       // and the active tab may change during that await (same reasoning as AddressBar).
@@ -441,9 +478,13 @@ export function useFullTextSearchFilters(
         openTocLineIndex: lineIndex,
         openNoteIndex: noteIndexOf(result.lineId) ?? undefined,  // a footnote hit pops its note open
         searchHighlightLineIndex: lineIndex,
-        // The query opens in the book view's search bar (marked there, dismissed by closing it),
-        // read in the same query language with this search's word distance and order.
-        searchHighlightQuery: executedQuery(),
+        // The book view's search bar opens with the words this hit actually matched (a
+        // spelling variant or expansion, in mark order), not the typed query, which may not
+        // occur in the book at all. Read with this search's word distance and order.
+        // An OR query keeps its own text: its matched words joined would turn into an AND.
+        searchHighlightQuery: matchedTerms.length && !executedQuery().includes('|')
+          ? matchedTerms.join(' ')
+          : executedQuery(),
         searchHighlightMaxWordDistance: maxWordDistance(),
         searchHighlightRequireOrdered: settings.searchRequireOrdered,
         // The snippet's first marked word, in the line's raw text: the view lands there.
@@ -473,6 +514,7 @@ export function useFullTextSearchFilters(
   }
 
   return {
+    streamBooks,
     atFilterVersion,
     atScopeBookIds,
     atScopeBookIdsNow,

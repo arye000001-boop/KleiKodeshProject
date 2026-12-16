@@ -1,5 +1,7 @@
 # "Never ask for admin" checks (installer --silent, file index background walk, updates in the
-# installed console copy). Everything prints into the log (NetFree blocks artifact downloads).
+# installed console copy), plus live UI checks of the real desktop host (job ui-live: user space on a
+# removable drive, the service banner / Settings "open setup"). Everything prints into the log
+# (NetFree blocks artifact downloads).
 #   gh workflow run no-admin-check.yml
 name: No-admin check
 on:
@@ -8,10 +10,15 @@ on:
       release:
         description: Release whose setup payload is reused (the setup exe itself is built from this commit)
         default: v11.1.0
+      only_ui:
+        description: Run only the live UI job (ui-live)
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
   installer:
+    if: ${{ !inputs.only_ui }}
     runs-on: windows-latest
     timeout-minutes: 75
     steps:
@@ -70,11 +77,40 @@ jobs:
           Write-Host "release $rel setup $($b.Length) bytes, payload at $offset; new bare exe $($bare.Length) bytes"
       - name: Install VSTO runtime (setup prerequisite)
         run: choco install vstor2010 -y --no-progress
+      - name: Uninstall removes WinSnap's type library (sandboxed install + uninstall)
+        shell: pwsh
+        run: |
+          # The sandbox redirects every HKCU write under this key (Layout::sandbox).
+          $pre = 'HKCU:\Software\KleiKodeshSetupSandbox\Software\Classes'
+          $iface = "$pre\Interface\{f5bca281-598d-4411-a252-74a25d86fc95}"
+          $lib = "$pre\TypeLib\{07df6997-9d4b-4a7a-a032-0c9b96abcb18}"
+          $fail = 0
+          foreach ($case in @(@{ name = 'ours'; typelib = '{07df6997-9d4b-4a7a-a032-0c9b96abcb18}'; keep = $false },
+                              @{ name = 'other library'; typelib = '{11111111-2222-3333-4444-555555555555}'; keep = $true })) {
+            $box = "$env:RUNNER_TEMP\winsnap-box-$([guid]::NewGuid().ToString('N'))"
+            Remove-Item 'HKCU:\Software\KleiKodeshSetupSandbox' -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item "$iface\TypeLib" -Force | Out-Null
+            Set-Item "$iface\TypeLib" -Value $case.typelib
+            New-Item "$lib\1.0\0\win64" -Force | Out-Null
+            Set-Item "$lib\1.0\0\win64" -Value 'C:\fake\winsnap.tlb'
+            foreach ($a in @(@('--silent'), @('--silent', '--uninstall'))) {
+              $p = Start-Process "$env:RUNNER_TEMP/KleiKodeshSetup-new.exe" -ArgumentList (@('--sandbox', $box) + $a) -Wait -PassThru
+              Write-Host "case '$($case.name)': setup $($a -join ' ') exit=$($p.ExitCode)"
+              if ($p.ExitCode) { $fail++; Get-Content "$box\Install\setup.log" -ErrorAction SilentlyContinue | Select-Object -Last 40 | Out-Host }
+            }
+            $hasIface = Test-Path $iface; $hasLib = Test-Path $lib
+            $ok = ($hasIface -eq $case.keep) -and -not $hasLib
+            Write-Host "case '$($case.name)': interface key present=$hasIface (expected $($case.keep)), typelib key present=$hasLib (expected False) -> $(if ($ok) { 'PASS' } else { 'FAIL' })"
+            if (-not $ok) { $fail++ }
+          }
+          Remove-Item 'HKCU:\Software\KleiKodeshSetupSandbox' -Recurse -Force -ErrorAction SilentlyContinue
+          if ($fail) { throw "WinSnap type-library uninstall check: $fail failure(s)" }
       - name: Silent install end to end (standard user + admin)
         shell: pwsh
         run: ./Build/installer-rs/tests/silent-install-e2e.ps1 -NewSetup "$env:RUNNER_TEMP/KleiKodeshSetup-new.exe" -OldSetup "$env:RUNNER_TEMP/KleiKodeshSetup-old.exe" -LauncherDll "$env:GITHUB_WORKSPACE\KitveiHakodesh\CSharpBackend\KitveiHakodeshLib\bin\Debug\KitveiHakodeshLib.dll"
 
   service:
+    if: ${{ !inputs.only_ui }}
     runs-on: windows-latest
     timeout-minutes: 120
     steps:
@@ -172,3 +208,156 @@ jobs:
           }
           AsUser '--walk-measure --drive C --index D:\kkwalk\index --wide C:\Users\Public\walktest' 'full drive C: walk numbers' 60
           if ($fail) { throw "$fail standard-user walk run(s) failed" }
+
+  removable-drives:
+    if: ${{ !inputs.only_ui }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - name: Build the selftests and the service
+        shell: pwsh
+        run: |
+          dotnet build KitveiHakodesh/CSharpBackend/KitveiHakodeshService.Tests -c Debug -v q -nologo -o C:\kk\tests
+          if ($LASTEXITCODE) { throw 'tests build failed' }
+          dotnet build KitveiHakodesh/CSharpBackend/KitveiHakodeshService -c Debug -v q -nologo -o C:\kk\service
+          if ($LASTEXITCODE) { throw 'service build failed' }
+      - name: Selftests as admin and as a standard user (NTFS + FAT32 VHD)
+        shell: pwsh
+        run: |
+          . ./.github/scripts/no-admin-vhd.ps1
+          $T = 'C:\kk\tests\KitveiHakodeshService.Tests.exe'
+          New-Vhd "$env:RUNNER_TEMP\fat.vhdx" fat32 R KKFAT
+          New-Vhd "$env:RUNNER_TEMP\ntfs.vhdx" ntfs Q KKNTFS
+          $fail = 0
+          foreach ($run in @(
+              @('--removable-drives-selftest --root C:\kkrd\{0}', 'removable drives (simulated volumes)'),
+              @('--resumable-walk-selftest --root C:\kkrw\{0}', 'resumable walk, NTFS system drive'),
+              @('--resumable-walk-selftest --root R:\kkrw{0}', 'resumable walk, FAT32 VHD'),
+              @('--resumable-walk-selftest --root Q:\kkrw{0}', 'resumable walk, NTFS VHD'),
+              @('--userspace-selftest', 'user space selftest'))) {
+            foreach ($who in 'admin', 'user') {
+              $a = $run[0] -f $who
+              if ($a -match '--root (\S+)') { New-Item -ItemType Directory -Force $Matches[1] | Out-Null; icacls $Matches[1] /grant 'Users:(OI)(CI)F' | Out-Null }
+              if ($who -eq 'admin') {
+                Write-Host "`n### $($run[1]) as admin"
+                & $T @($a -split ' '); if ($LASTEXITCODE) { $fail++ }
+              } else {
+                if (-not (Invoke-AsStandardUser $T $a "$($run[1]) as a standard user" 15)) { $fail++ }
+              }
+            }
+          }
+          # NTFS with its USN journal deleted: the walk must still work (elevated: no journal -> walk fallback)
+          fsutil usn deletejournal /d Q: | Out-Host
+          New-Item -ItemType Directory -Force Q:\kkrw-nojournal | Out-Null
+          Write-Host "`n### resumable walk, NTFS VHD without a USN journal, as admin"
+          & $T --resumable-walk-selftest --root Q:\kkrw-nojournal; if ($LASTEXITCODE) { $fail++ }
+          if ($fail) { throw "$fail selftest run(s) failed" }
+      - name: Real Windows service (LocalSystem) follows VHD arrival, letter change and removal
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          . ./.github/scripts/no-admin-vhd.ps1
+          $T = 'C:\kk\tests\KitveiHakodeshService.Tests.exe'
+          & C:\kk\service\KitveiHakodeshService.exe --install | Out-Host
+          $svc = Get-CimInstance Win32_Service -Filter "Name='KitveiHakodeshSvc'"
+          Write-Host "service: $($svc.PathName) as $($svc.StartName), state $($svc.State)"
+          if (-not $svc) { throw 'service not registered' }
+          if ($svc.State -ne 'Running') { Start-Service KitveiHakodeshSvc }
+          $up = $false; for ($i = 0; $i -lt 120 -and -not $up; $i++) { $up = Test-Path '\\.\pipe\KitveiHakodesh'; if (-not $up) { Start-Sleep -Milliseconds 500 } }
+          if (-not $up) { throw 'service pipe never opened' }
+          New-Vhd "$env:RUNNER_TEMP\a.vhdx" fat32 K KKA
+          New-Item -ItemType Directory -Force K:\docs | Out-Null; Set-Content K:\docs\note.pdf 'x'
+          New-Vhd "$env:RUNNER_TEMP\b.vhdx" ntfs N KKB
+          Dismount-Vhd "$env:RUNNER_TEMP\b.vhdx"
+          $idLine = & $T --volume-identity --letter K; Write-Host "volume A: $idLine"
+          if ($idLine -notmatch 'id=(\S+) serial=(\d+) label=(\S*)') { throw 'no identity for K:' }
+          $id = $Matches[1]; $serial = $Matches[2]; $label = $Matches[3]
+          $out = "$env:RUNNER_TEMP\probe.txt"
+          $probe = Start-Process $T -ArgumentList '--volumes-service-probe', '--out', $out, '--id', $id, '--serial', $serial, '--label', $label, '--rel', 'docs', '--seconds', '150' -PassThru -NoNewWindow
+          function Mark([string]$what) { Start-Sleep -Seconds 10; Add-Content $out "---- $what"; Write-Host "---- $what" }
+          Mark 'attached at K'
+          Get-Partition -DriveLetter K | Set-Partition -NewDriveLetter L; Mark 'letter K -> L'
+          Dismount-Vhd "$env:RUNNER_TEMP\a.vhdx"; Mark 'A detached'
+          Mount-Vhd "$env:RUNNER_TEMP\b.vhdx" L; Mark 'B (other drive) attached at the same letter L'
+          Dismount-Vhd "$env:RUNNER_TEMP\b.vhdx"; Mount-Vhd "$env:RUNNER_TEMP\a.vhdx" M; Mark 'A back at M'
+          Dismount-Vhd "$env:RUNNER_TEMP\a.vhdx"; Mark 'A detached again'
+          $probe.WaitForExit(200000) | Out-Null
+          $lines = Get-Content $out
+          Write-Host "`n--- probe log ---"; $lines | ForEach-Object { Write-Host $_ }
+          # resolve state at each mark = the last "resolve" line before it
+          $state = ''; $at = @{}
+          foreach ($l in $lines) { if ($l -match "resolve '(.*)'$") { $state = $Matches[1] } elseif ($l -match '^---- (.*)$') { $at[$Matches[1]] = $state } }
+          $versions = @($lines -match ' version ').Count
+          $fail = 0
+          function Expect([bool]$ok, [string]$what) { if ($ok) { Write-Host "  ok   $what" } else { Write-Host "  FAIL $what"; $script:fail++ } }
+          Expect ($at['attached at K'] -ieq 'K:\docs') "attached at K: resolves to K:\docs ($($at['attached at K']))"
+          Expect ($at['letter K -> L'] -ieq 'L:\docs') "letter change: resolves to L:\docs ($($at['letter K -> L']))"
+          Expect ($at['A detached'] -eq '') "detached: not connected ('$($at['A detached'])')"
+          Expect ($at['B (other drive) attached at the same letter L'] -eq '') "other drive at the same letter: A stays not connected ('$($at['B (other drive) attached at the same letter L'])')"
+          Expect ($at['A back at M'] -ieq 'M:\docs') "attached again at M: resolves to M:\docs ($($at['A back at M']))"
+          Expect ($at['A detached again'] -eq '') "detached again: not connected"
+          Expect ($versions -ge 6) "volume stream sent a frame per change ($versions frames)"
+          Get-ChildItem C:\kk\service\logs -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "--- $($_.Name)"; Get-Content $_.FullName -Tail 40 | ForEach-Object { Write-Host "  $_" } }
+          if ($fail) { throw "$fail service check(s) failed" }
+
+  # The real desktop host (Release) driven with Playwright over CDP (KitveiHakodesh/vue-frontend/e2e-hosted,
+  # run-hosted-rig.mjs --userspace --service-banner; checks in userspace-scenario.mjs). PASS / FAIL lines and the
+  # page console go into the log.
+  ui-live:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with: { submodules: recursive }
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: '10.0.x' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: microsoft/setup-msbuild@v3
+      - name: NuGet restore + service build
+        shell: pwsh
+        run: |
+          # the service build requires the (secret, git-ignored) mirror file; the test never downloads from HebrewBooks
+          Set-Content KitveiHakodesh/CSharpBackend/KitveiHakodesh.Core/HebrewBooks/hb-mirror.json '{}'
+          foreach ($config in git ls-files '*packages.config') {
+            nuget restore $config -PackagesDirectory (Join-Path (Split-Path $config) '..\packages') -NonInteractive
+            if ($LASTEXITCODE) { throw "nuget restore $config failed" }
+          }
+          dotnet build KitveiHakodesh/CSharpBackend/KitveiHakodeshService -c Release -v q -nologo
+          if ($LASTEXITCODE) { throw 'service build failed' }
+      - name: npm ci
+        working-directory: KitveiHakodesh/vue-frontend
+        run: npm ci --no-audit --no-fund
+      - name: Frontend build
+        working-directory: KitveiHakodesh/vue-frontend
+        run: npx vite build
+      - name: Live UI checks (user space removable drive, service banner, Settings row)
+        working-directory: KitveiHakodesh/vue-frontend
+        shell: pwsh
+        run: |
+          # "installed" product without a running Windows service: the Settings row offers to open setup
+          $inst = Join-Path $env:LOCALAPPDATA 'KleiKodesh\KitveiHakodeshService'
+          New-Item -ItemType Directory -Force $inst | Out-Null
+          Set-Content (Join-Path $inst 'KitveiHakodeshService.exe') 'not a real exe'
+          node e2e-hosted/run-hosted-rig.mjs --userspace --service-banner --host-config Release --require-all 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP\ui-live-log.txt"
+          $code = $LASTEXITCODE
+          Write-Host "`n=== PASS / FAIL / NOT-CHECKED ==="
+          $lines = @(Select-String -Path "$env:RUNNER_TEMP\ui-live-log.txt" -Pattern '^(\[rig [^\]]*\] )?(PASS|FAIL|NOT-CHECKED|ERROR) ' | ForEach-Object { $_.Line })
+          $lines | ForEach-Object { Write-Host $_ }
+          # every check must run and pass: any FAIL / ERROR / NOT-CHECKED line fails the job, whatever the exit code
+          $bad = @($lines | Where-Object { $_ -match '^(\[rig [^\]]*\] )?(FAIL|NOT-CHECKED|ERROR) ' })
+          if (-not ($lines | Where-Object { $_ -match 'PASS ' })) { throw 'no PASS line: the checks did not run' }
+          if ($bad.Count) { throw "$($bad.Count) FAIL / NOT-CHECKED / ERROR line(s)" }
+          exit $code
+      - name: Clean up (stand-in setup, KleiKodesh folder, VHDs)
+        if: always()
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Process -Filter "Name='KleiKodeshSetup.exe'" | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          Remove-Item (Join-Path $env:LOCALAPPDATA 'KleiKodesh') -Recurse -Force -ErrorAction SilentlyContinue
+          Get-DiskImage -ImagePath "$env:RUNNER_TEMP\kk-ui-fat.vhdx" -ErrorAction SilentlyContinue | Where-Object Attached | Dismount-DiskImage | Out-Null
+          Write-Host 'cleaned'

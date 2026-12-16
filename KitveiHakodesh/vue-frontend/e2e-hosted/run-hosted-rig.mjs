@@ -28,7 +28,11 @@ import { makeFixtures } from './torat-emet-fixtures.mjs'
 import { runToratEmetChecks, toratEmetEnv } from './torat-emet-scenario.mjs'
 import { runApiChecks } from './api-scenario.mjs'
 import { runIssueChecks } from './issue-checks.mjs'
+import { runTwoHostsChecks } from './two-hosts-scenario.mjs'
 import { runNotebookChecks } from './notebook-scenario.mjs'
+import { fileEditingScenario } from './file-editing-scenario.mjs'
+import { runUserSpaceChecks, runServiceBannerChecks, cleanupSetupStub } from './userspace-scenario.mjs'
+import { runPdfGlyphDesktopChecks } from './pdf-glyph/pdf-glyph-desktop.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const frontendDir = path.resolve(here, '..')
@@ -53,12 +57,29 @@ const api = flag('--api')
 const pdfOnly = flag('--pdf-only')
 // --issue-checks: after the other checks, live checks for closed GitHub issues (issue-checks.mjs)
 const issueChecks = flag('--issue-checks')
+// --two-hosts: after the other checks, a second host process as the Word pane on the same profile (two-hosts-scenario.mjs)
+const twoHosts = flag('--two-hosts')
 // --notebook: a notebook in editing mode driven with real keys (notebook-scenario.mjs); the host starts with no file
 const notebook = flag('--notebook')
+// --file-editing: the user's own .docx edited, saved, recovered after a crash (file-editing-scenario.mjs); alone, or after --notebook
+const fileEditing = flag('--file-editing')
+// --userspace: user space with a removable drive (FAT32 VHD) + the Settings "open setup" row (userspace-scenario.mjs)
+const userspace = flag('--userspace')
+// --service-banner: afterwards, the host again with NO service (banner, open setup, try again), in he and en
+const serviceBanner = flag('--service-banner')
+// --host-config Release: build the host in Release (what ships; the Settings "open setup" row needs it)
+const hostConfig = option('--host-config', 'Debug')
+// --pdf-glyph <dir>: the PDF reader's PDFium glyph checks on the test PDFs in <dir> (pdf-glyph/pdf-glyph-desktop.mjs)
+const pdfGlyphOpt = option('--pdf-glyph', null)
+const pdfGlyphDir = pdfGlyphOpt && path.resolve(pdfGlyphOpt)
+const noFileLaunch = notebook || fileEditing || userspace || !!pdfGlyphDir
+// --require-all: a check that could not run here (NOT-CHECKED) fails the run (CI: every check must run)
+const requireAll = flag('--require-all')
 const apiPdf = path.resolve(option('--pdf', path.join(projectRoot, 'KitveiHakodesh', 'FastDocView', 'test-data', 'word-picture-effects', 'effects-light-two-v1.pdf')))
 const apiBigPdf = option('--big-pdf', null)
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kh-hosted-rig-'))
+// the long path: a runner's temp folder is named in the short form (RUNNER~1), which the service refuses for a file to open
+const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'kh-hosted-rig-')))
 const serviceBuildDir = aot
   ? path.join(root, 'aot-service')
   : path.resolve(option('--service-dir', path.join(backendDir, 'KitveiHakodeshService', 'bin', 'Release', 'net10.0-windows')))
@@ -101,7 +122,7 @@ function buildHost() {
   fs.utimesSync(khsStamp, future, future)
   runStep('host build', findMsBuild(), [
     path.join(backendDir, 'KitveiHakodeshDesktopApp', 'KitveiHakodeshDesktopApp.csproj'),
-    '/p:Configuration=Debug', `/p:OutDir=${hostDir}\\`, `/p:VueBuildStamp=${stamp}`, `/p:KhsPublishedExe=${khsStamp}`,
+    `/p:Configuration=${hostConfig}`, `/p:OutDir=${hostDir}\\`, `/p:VueBuildStamp=${stamp}`, `/p:KhsPublishedExe=${khsStamp}`,
     '/v:m', '/nr:false', '/m:1', '/restore',
   ])
 }
@@ -184,10 +205,20 @@ function teardown() {
 }
 
 // ── 3. checks ───────────────────────────────────────────────────────────────
-async function check(name, fn) {
+// one check that never settles (a page call left waiting, e.g. a clipboard permission) fails itself after timeoutMs
+// instead of holding the whole run until the job timeout. A hung check is not cancelled and may still drive the page,
+// so every later check is reported as skipped rather than run beside it.
+let hungCheck = null
+async function check(name, fn, timeoutMs = 180_000) {
   const t0 = Date.now()
+  if (hungCheck) {
+    results.push({ name, ok: false, detail: `skipped: "${hungCheck}" hung` })
+    log(`FAIL ${name} - skipped: "${hungCheck}" hung`)
+    return
+  }
+  let timer
   try {
-    const detail = await fn()
+    const detail = await Promise.race([fn(), new Promise((_, reject) => { timer = setTimeout(() => { hungCheck = name; reject(new Error(`no result within ${timeoutMs / 1000} s (check hung)`)) }, timeoutMs) })])
     // a check that could not run here (no Word, no dictionary on the runner): not a pass, not a failure
     if (detail && typeof detail === 'object' && 'notChecked' in detail) {
       results.push({ name, ok: true, notChecked: true, detail: detail.notChecked })
@@ -199,6 +230,8 @@ async function check(name, fn) {
   } catch (e) {
     results.push({ name, ok: false, detail: e.message })
     log(`FAIL ${name} - ${e.message}`)
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -377,7 +410,7 @@ async function runChecks(page, consoleErrors) {
 // ── main ────────────────────────────────────────────────────────────────────
 async function main() {
   if (aot) publishAotService()
-  for (const f of [...(notebook ? [] : api ? [apiPdf] : [textDoc, pictureDoc]), path.join(serviceBuildDir, 'KitveiHakodeshService.exe')])
+  for (const f of [...(noFileLaunch ? [] : api ? [apiPdf] : [textDoc, pictureDoc]), path.join(serviceBuildDir, 'KitveiHakodeshService.exe')])
     if (!fs.existsSync(f)) throw new Error(`missing ${f}`)
   log(`rig folder ${root}`)
   // --host-dir <folder>: reuse a host build this rig made (the "host" folder of a --keep run)
@@ -392,9 +425,12 @@ async function main() {
   const serviceExe = shadowService()
   // One app root for both processes (AppRootFolder): the rig's own folder, never the user's.
   const appRoot = path.join(root, 'app-root')
-  startProcess('service', serviceExe, [], { ...toratEmetEnv(toratFixtures), KHS_PIPE_NAME: pipeName, KHS_DATA_DIR: serviceBuildDir, KHS_APP_ROOT: appRoot, KHS_OWNER_PID: String(process.pid) })
-  await waitFor(`service pipe ${pipeName}`, async () => pipeListed(), 120_000)
-  log(`service up on ${pipeName}`)
+  const startService = async () => {
+    startProcess('service', serviceExe, [], { ...toratEmetEnv(toratFixtures), KHS_PIPE_NAME: pipeName, KHS_DATA_DIR: serviceBuildDir, KHS_APP_ROOT: appRoot, KHS_OWNER_PID: String(process.pid) })
+    await waitFor(`service pipe ${pipeName}`, async () => pipeListed(), 120_000)
+    log(`service up on ${pipeName}`)
+  }
+  await startService()
 
   const port = await freePort()
   const profile = path.join(root, 'profile')
@@ -407,9 +443,103 @@ async function main() {
     bigPdf = path.join(root, 'pdfs', apiBigPdf ? path.basename(apiBigPdf) : 'עותק גדול.pdf')
     fs.copyFileSync(apiBigPdf ? path.resolve(apiBigPdf) : apiPdf, bigPdf)
   }
-  startProcess('host', hostExe, notebook ? [] : [api ? launchPdf : textDoc], {
+  const hostEnv = {
     KH_TEST_CDP_PORT: String(port), KH_TEST_PROFILE_DIR: profile, KHS_PIPE_NAME: pipeName, KHS_APP_ROOT: appRoot,
+  }
+  startProcess('host', hostExe, noFileLaunch ? [] : [api ? launchPdf : textDoc], hostEnv)
+  const ownFiles = fileEditing ? fileEditingScenario({ check, waitFor, root, frontendDir, dataDir: serviceBuildDir }) : null
+  await attachAndRun(port, async (page, consoleErrors) => {
+    if (notebook) await runNotebookChecks({ page, check, waitFor, root, consoleErrors, log })
+    else if (pdfGlyphDir) await runPdfGlyphDesktopChecks({ page, check, waitFor, log, testDir: pdfGlyphDir, hostDir })
+    else if (userspace) await runUserSpaceChecks({ page, check, waitFor, log, consoleErrors, hostRelease: hostConfig === 'Release' })
+    else if (api) await runApiChecks({ page, check, waitFor, root, launchPdf, bigPdf, appRoot, consoleErrors, pdfOnly })
+    else if (!fileEditing) await runChecks(page, consoleErrors)
+    if (ownFiles) {
+      consoleErrors.length = 0                           // the notebook's were judged by its own check
+      await ownFiles.beforeCrash(page, consoleErrors)
+    }
+    if (issueChecks) await runIssueChecks({ page, check, waitFor, hostAlive: () => started.some((s) => s.name === 'host' && s.child.exitCode == null) })
+    if (twoHosts) await runTwoHostsChecks({ page, check, waitFor, root, log, startWordPane: () => startProcess('word-pane', hostExe, [], { ...hostEnv, KH_TEST_WORD_PANE: '1' }) })
   })
+
+  if (ownFiles) {
+    /** The app killed, as a crash does (with the service: as a power cut), and started again on the same profile. */
+    const restart = async (withService, run) => {
+      stopProcess('host')
+      if (withService) {
+        stopProcess('service')
+        await waitFor('the service gone', async () => !pipeListed(), 30_000)
+        await startService()
+      }
+      const nextPort = await freePort()
+      const host = startProcess('host', hostExe, [], { ...hostEnv, KH_TEST_CDP_PORT: String(nextPort) })
+      await attachAndRun(nextPort, (page, consoleErrors) => run(page, consoleErrors, host))
+    }
+    await restart(true, (page) => ownFiles.afterCrash(page))
+    await restart(false, (page, consoleErrors, host) => ownFiles.afterSecondCrash(page, consoleErrors, {
+      closeApp: () => closeWindowsOf(host.pid),
+      appGone: () => host.exitCode != null,
+    }))
+  }
+
+  if (serviceBanner) {
+    // The host again, with nothing on its pipe and no service exe to start: the service is "not installed".
+    stopProcess('host')
+    cleanupSetupStub()
+    const hidden = []
+    for (const p of [path.join(hostDir, 'KitveiHakodeshService.exe'), path.join(hostDir, 'KitveiHakodeshService')])
+      if (fs.existsSync(p)) { fs.renameSync(p, p + '.rig-hidden'); hidden.push(p); log(`hid ${p} (no service exe to start)`) }
+    try {
+      const port2 = await freePort()
+      startProcess('host', hostExe, [], { ...hostEnv, KH_TEST_CDP_PORT: String(port2), KHS_PIPE_NAME: `KitveiHakodesh.rig-nosvc-${process.pid}` })
+      await attachAndRun(port2, async (page, consoleErrors) => {
+        for (const lang of ['he', 'en']) await runServiceBannerChecks({ page, check, waitFor, consoleErrors, lang })
+      })
+    } finally {
+      stopProcess('host')
+      cleanupSetupStub()
+      for (const p of hidden) { try { fs.renameSync(p + '.rig-hidden', p) } catch (e) { log(`could not restore ${p}: ${e.message}`) } }
+    }
+  }
+}
+
+/** Asks every visible window of process `pid` to close as its X does (WM_SYSCOMMAND / SC_CLOSE; a bare WM_CLOSE is Task Manager's to WinForms, and is never held). */
+function closeWindowsOf(pid) {
+  const ps = `Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+public static class RigWindows {
+  delegate bool Each(IntPtr window, IntPtr data);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Each each, IntPtr data);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr window, uint which);
+  public static int Close(uint wanted) {
+    int asked = 0;
+    EnumWindows((window, data) => {
+      uint pid; GetWindowThreadProcessId(window, out pid);
+      if (pid == wanted && IsWindowVisible(window) && GetWindow(window, 4) == IntPtr.Zero) { PostMessage(window, 0x112, (IntPtr)0xF060, IntPtr.Zero); asked++; }
+      return true;
+    }, IntPtr.Zero);
+    return asked;
+  }
+}
+'@
+[RigWindows]::Close(${pid})`
+  const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(ps, 'utf16le').toString('base64')], { encoding: 'utf8' })
+  if (!(Number(r.stdout.trim()) > 0)) throw new Error(`no window of the app to close: ${r.stdout}${r.stderr}`)
+  log(`asked ${r.stdout.trim()} window(s) of the app to close`)
+}
+
+function stopProcess(name) {
+  for (const s of started) {
+    if (s.name !== name || s.child.exitCode != null) continue
+    log(`stop ${name} (pid ${s.child.pid}, tree)`)
+    spawnSync('taskkill', ['/PID', String(s.child.pid), '/T', '/F'], { stdio: 'ignore' })
+  }
+}
+
+async function attachAndRun(port, run) {
   await waitFor('DevTools endpoint', async () => (await fetch(`http://127.0.0.1:${port}/json/version`)).ok, 90_000, 500)
   const browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
   try {
@@ -419,7 +549,7 @@ async function main() {
     page.on('console', (m) => { if (m.type() === 'error') { const at = m.location(); consoleErrors.push(m.text() + (at?.url ? `  @ ${at.url}:${at.lineNumber}` : '')) } })
     page.on('pageerror', (e) => consoleErrors.push(e.stack || String(e)))
     // the notebook run prints the whole page console into the log
-    if (notebook) page.on('console', (m) => console.log(`[page ${m.type()}] ${m.text()}`))
+    if (notebook || fileEditing || userspace || serviceBanner || pdfGlyphDir) page.on('console', (m) => console.log(`[page ${m.type()}] ${m.text()}`))
     await waitFor('test hooks', () => page.evaluate(() => !!window.__khTest), 60_000)
     // a fresh profile shows the first-run wizard over everything: seed the two settings it checks
     // (settingsStore app.setupDone / app.termsAccepted under the persistence prefix) and reload once
@@ -437,10 +567,7 @@ async function main() {
       for (const err of consoleErrors.splice(0)) log(`before the seeding reload (not counted): ${err}`)
     }
     log(`attached to ${page.url()}`)
-    if (notebook) await runNotebookChecks({ page, check, waitFor, root, consoleErrors, log })
-    else if (api) await runApiChecks({ page, check, waitFor, root, launchPdf, bigPdf, appRoot, consoleErrors, pdfOnly })
-    else await runChecks(page, consoleErrors)
-    if (issueChecks) await runIssueChecks({ page, check, waitFor, hostAlive: () => started.some((s) => s.name === 'host' && s.child.exitCode == null) })
+    await run(page, consoleErrors)
   } finally {
     await browser.close().catch(() => {})
   }
@@ -449,7 +576,7 @@ async function main() {
 let exitCode = 1
 try {
   await main()
-  exitCode = results.length && results.every((r) => r.ok) ? 0 : 1
+  exitCode = results.length && results.every((r) => r.ok && !(requireAll && r.notChecked)) ? 0 : 1
 } catch (e) {
   log(`ERROR ${e.stack ?? e}`)
 } finally {

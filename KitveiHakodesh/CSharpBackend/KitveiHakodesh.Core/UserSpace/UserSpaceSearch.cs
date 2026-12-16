@@ -3,9 +3,10 @@ using KitveiHakodesh.Core.SeforimDbCatalog;
 
 namespace KitveiHakodesh.Core.UserSpace;
 
-/// <summary>One UserSpace root: EITHER a catalog category (by id) OR a folder on the computer
-/// (absolute path). The list order of the roots is the user's order.</summary>
-public sealed record UserSpaceRoot(int? CategoryId, string? Folder);
+/// <summary>One UserSpace root: EITHER a catalog category (by id) OR a folder on the computer: an absolute path (the system
+/// drive, and roots added before drives were kept by identity), or a folder on a volume kept by identity (<paramref name="Volume"/>,
+/// found whatever its letter; while it is not connected the root has no hits). The list order of the roots is the user's order.</summary>
+public sealed record UserSpaceRoot(int? CategoryId, string? Folder, LocalVolumeFolder? Volume = null);
 
 /// <summary>One UserSpace search hit (userSpaceSearch wire shape). A catalog hit has
 /// BookId &gt; 0, LineIndex and TocPath (same meaning as <see cref="CatalogTocHit"/>) and an
@@ -22,6 +23,8 @@ public sealed class UserSpaceSearchHit
     public string Title { get; set; } = "";
     /// <summary>A file hit: the folder line with the Hebrew folder names (Torat Emet under an install's Books); empty = the folder as it is.</summary>
     public string DisplayFolder { get; set; } = "";
+    /// <summary>A file hit: last modified, Unix milliseconds, as the file index stores it; 0 = unknown.</summary>
+    public long ModifiedDate { get; set; }
 }
 
 /// <summary>Result of a UserSpace search (userSpaceSearch wire shape). The not-ready fields
@@ -74,14 +77,16 @@ public static class UserSpaceSearch
         var result = new UserSpaceSearchResult();
         var categoryIds = new List<int>();
         var folders = new List<string>();
+        var volumeFolders = new List<string>();
+        // a drive change the notices missed is seen before the search (and the volumes are read once for it)
+        roots = Resolve(roots, LocalVolumeWatcher.CheckNow(), folders, volumeFolders);
         foreach (var root in roots)
-        {
             if (root.CategoryId is { } id) categoryIds.Add(id);
-            else if (!string.IsNullOrWhiteSpace(root.Folder)) folders.Add(root.Folder);
-        }
 
         // Both halves at once; each is a single filtered index query.
-        var fileTask = files.SearchUnderFoldersAsync(query, folders, ct);
+        var fileTask = folders.Count > 0 ? files.SearchUnderFoldersAsync(query, folders, ct) : Task.FromResult(new List<PathEntry>());
+        // folders on drives the shared index does not crawl (removable...): their per-volume indexes, while connected
+        var volumeTask = volumeFolders.Count > 0 ? Task.Run(() => files.Volumes.SearchUnderFolders(query, volumeFolders), ct) : Task.FromResult(new List<PathEntry>());
         CatalogTocSearchResult? catalogResult = categoryIds.Count == 0
             ? null
             : await Task.Run(() => catalog.Search(query, categoryIds), ct);
@@ -90,6 +95,9 @@ public static class UserSpaceSearch
         List<PathEntry> fileEntries;
         try { fileEntries = await fileTask; }
         catch (Exception) when (!ct.IsCancellationRequested) { fileEntries = []; }
+        // a per-volume index failure (a drive pulled out mid-read) costs only its hits
+        try { fileEntries.AddRange(await volumeTask); }
+        catch (Exception exception) when (!ct.IsCancellationRequested) { global::KitveiHakodesh.Core.Common.HandledErrorLog.Report("User-space search: the per-drive file indexes failed", exception); }
 
         if (catalogResult is not null)
         {
@@ -120,7 +128,7 @@ public static class UserSpaceSearch
         var ranked = new List<Ranked>();
         if (catalogHits is not null)
             foreach (var hit in catalogHits)
-                ranked.Add(new Ranked(hit.Keys, hit.Level, hit.TreeOrder, CatalogRootIndex(hit, roots), hit, ""));
+                ranked.Add(new Ranked(hit.Keys, hit.Level, hit.TreeOrder, CatalogRootIndex(hit, roots), hit, "", 0));
 
         foreach (var entry in fileEntries)
         {
@@ -130,7 +138,7 @@ public static class UserSpaceSearch
             int rootIndex = FolderRootIndex(path, roots);
             if (rootIndex < 0) continue;   // cannot happen: the index filter matched a root
             // A file is a book-title hit: level 0.
-            ranked.Add(new Ranked(entry.Keys, 0, 0, rootIndex, null, path));
+            ranked.Add(new Ranked(entry.Keys, 0, 0, rootIndex, null, path, long.TryParse(entry.DateMs, out long modified) ? modified : 0));
         }
 
         var tokens = SeforimDbCatalogTextNormalizer.TokenizeQuery(query);
@@ -162,12 +170,45 @@ public static class UserSpaceSearch
             var r = ranked[i];
             hits.Add(r.Hit is not null
                 ? new UserSpaceSearchHit { BookId = r.Hit.BookId, LineIndex = r.Hit.LineIndex, TocPath = r.Hit.TocPath }
-                : new UserSpaceSearchHit { BookId = 0, LineIndex = -1, FilePath = r.FilePath, Title = LocalFiles.ToratEmet.ToratEmetNames.FileTitle(r.FilePath) ?? "", DisplayFolder = LocalFiles.ToratEmet.ToratEmetNames.DisplayFolder(System.IO.Path.GetDirectoryName(r.FilePath)) });
+                : new UserSpaceSearchHit { BookId = 0, LineIndex = -1, FilePath = r.FilePath, Title = LocalFiles.ToratEmet.ToratEmetNames.FileTitle(r.FilePath) ?? "", DisplayFolder = LocalFiles.ToratEmet.ToratEmetNames.DisplayFolder(System.IO.Path.GetDirectoryName(r.FilePath)), ModifiedDate = r.ModifiedDate });
         }
         return hits;
     }
 
-    private readonly record struct Ranked(RankKeys Keys, int Level, long TreeOrder, int RootIndex, CatalogTocHit? Hit, string FilePath);
+    /// <summary>
+    /// The roots with each volume folder spelled under its volume's current letter (a disconnected one gets no folder: no hits,
+    /// its place in the order kept), and the folders split by index: the shared file index's (<paramref name="shared"/>: plain paths,
+    /// and folders on drives it crawls) and the per-volume indexes' (<paramref name="onVolumes"/>).
+    /// </summary>
+    internal static IReadOnlyList<UserSpaceRoot> Resolve(IReadOnlyList<UserSpaceRoot> roots, IReadOnlyList<LocalVolume> volumes,
+        List<string> shared, List<string> onVolumes)
+    {
+        var resolved = new List<UserSpaceRoot>(roots.Count);
+        foreach (UserSpaceRoot root in roots)
+        {
+            if (root.CategoryId is not null) { resolved.Add(root); continue; }
+            if (root.Volume is { } v && !string.IsNullOrWhiteSpace(v.VolumeId))
+            {
+                LocalVolume? volume = LocalVolumes.Find(volumes, v.VolumeId, (uint)v.VolumeSerial, v.VolumeLabel ?? "");
+                if (volume is null) { resolved.Add(root with { Folder = null }); continue; }
+                string folder = LocalVolumes.MountPath(volume, v.RelativePath ?? "");
+                (LocalVolumeFileIndexes.IsCoveredBySharedIndex(volume) ? shared : onVolumes).Add(folder);
+                resolved.Add(root with { Folder = folder });
+                continue;
+            }
+            if (!string.IsNullOrWhiteSpace(root.Folder))
+            {
+                // a plain folder (a subfolder the search page scopes to, or a root kept by path) on a drive the shared index does
+                // not crawl: that drive's own index
+                bool onOwnIndex = LocalVolumes.Containing(volumes, root.Folder) is { } on && !LocalVolumeFileIndexes.IsCoveredBySharedIndex(on);
+                (onOwnIndex ? onVolumes : shared).Add(root.Folder);
+            }
+            resolved.Add(root);
+        }
+        return resolved;
+    }
+
+    private readonly record struct Ranked(RankKeys Keys, int Level, long TreeOrder, int RootIndex, CatalogTocHit? Hit, string FilePath, long ModifiedDate);
 
     /// <summary>The first root, in the user's order, that is a category above the hit's book.</summary>
     private static int CatalogRootIndex(CatalogTocHit hit, IReadOnlyList<UserSpaceRoot> roots)

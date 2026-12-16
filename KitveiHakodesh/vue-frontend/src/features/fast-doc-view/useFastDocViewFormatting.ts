@@ -5,23 +5,31 @@
  * (the focus in the text, as in Word), so they win over the app's keys on the same combination while typing.
  */
 import { computed, nextTick, ref, shallowRef, watch, type Ref } from 'vue'
-import { useEventListener, useThrottleFn } from '@vueuse/core'
+import { useEventListener, useMutationObserver, useThrottleFn } from '@vueuse/core'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { useShortcutsStore } from '@/shortcuts/shortcutsStore'
-import type { FastDocViewHighlight, FastDocViewParagraphStyleId, FastDocViewRunFormat } from '@/webview-host/notebooksApi'
+import type { FastDocViewCaseChange, FastDocViewHighlight, FastDocViewParagraphStyleId, FastDocViewRunFormat, FastDocViewUnderlineStyle } from '@/webview-host/notebooksApi'
 import type { FastDocViewHeading } from '@/webview-host/fastDocViewApi'
 import type { useFastDocViewEditor } from './useFastDocViewEditor'
+import { grownFontSize } from './fastDocViewFontChoices'
 
 export type FastDocViewFormatEditor = Pick<ReturnType<typeof useFastDocViewEditor>,
-  'captureFormatTarget' | 'firstTextInSelection' | 'selectionLooks' | 'applyRunFormat' | 'applyParagraphStyle' | 'clearFormatting' | 'caretBlock'>
+  'captureFormatTarget' | 'caretFormatHere' | 'caretFormatVersion' | 'firstTextInSelection' | 'selectionLooks' | 'applyRunFormat' | 'applyParagraphStyle' | 'clearFormatting' | 'caretBlock'>
 
 /** The last colour / highlight used, for every notebook of the session (as Word's split buttons). */
-const lastColor = ref('C00000')
-const lastHighlight = ref<Exclude<FastDocViewHighlight, 'none'>>('yellow')
+export const lastColor = ref('C00000')
+export const lastHighlight = ref<Exclude<FastDocViewHighlight, 'none'>>('yellow')
+
+/** The highlights the bar offers, as drawn (Word's palette). */
+export const HIGHLIGHT_CSS: Partial<Record<FastDocViewHighlight, string>> = {
+  yellow: '#FFFF00', green: '#00FF00', cyan: '#00FFFF', magenta: '#FF00FF', blue: '#0000FF', red: '#FF0000',
+  darkYellow: '#808000', lightGray: '#C0C0C0',
+}
 
 export const FORMAT_SHORTCUT_IDS = [
   'doc.format.bold', 'doc.format.italic', 'doc.format.underline',
   'doc.format.heading1', 'doc.format.heading2', 'doc.format.heading3', 'doc.format.normal', 'doc.clearFormatting',
+  'doc.format.growFont', 'doc.format.shrinkFont', 'doc.format.changeCase', 'doc.format.subscript', 'doc.format.superscript', 'doc.format.fontDialog',
 ] as const
 export type FormatShortcutId = typeof FORMAT_SHORTCUT_IDS[number]
 
@@ -34,6 +42,7 @@ export function useFastDocViewFormatting(options: {
   contentVersion: () => number
   /** The bar is on screen: the selection's looks are read only then (the keys work either way). */
   barShown: () => boolean
+  openFontDialog: () => void
 }) {
   const { editor, host, headings } = options
   const hostWindow = useHostWindow()
@@ -42,14 +51,33 @@ export function useFastDocViewFormatting(options: {
   /** The paragraph the selection starts in (the caret's when collapsed). */
   const selectionBlock = ref<number | null>(null)
   const looks = ref({ bold: false, italic: false, underline: false })
-  function refreshLooks() {
-    if (!options.barShown()) return
+  function refreshLooks(always = false) {
+    if (!always && !options.barShown()) return
     const selection = hostWindow.getSelection()
     const anchor = selection?.anchorNode
-    if (!anchor || !host.value?.contains(anchor)) return
+    if (!anchor || !host.value?.contains(anchor)) {
+      // not pressed in the text yet: the document's start, where Word's caret is when a file opens
+      const first = runLooks.value.fontName === null ? host.value?.querySelector('.fast-doc-view-block-text') : null
+      if (first) runLooks.value = looksOfRun(firstRunOf(first), null)
+      return
+    }
     looks.value = editor.selectionLooks()
     selectionBlock.value = editor.captureFormatTarget()?.places?.[0].block ?? editor.caretBlock.value
-    runLooks.value = readRunLooks(selection!)
+    const drawn = readRunLooks(selection!)
+    // a caret format (a size or colour set with nothing selected): shown as the text typed next will look
+    const pending = editor.caretFormatHere()?.format
+    runLooks.value = !pending ? drawn : {
+      ...drawn,
+      sizePt: pending.fontSizeHalfPoints ? pending.fontSizeHalfPoints / 2 : drawn.sizePt,
+      color: pending.color === undefined ? drawn.color : pending.color && pending.color !== 'auto' ? pending.color.toUpperCase() : null,
+      highlight: pending.highlight === undefined ? drawn.highlight
+        : pending.highlight === 'none' ? null : HIGHLIGHT_CSS[pending.highlight]?.slice(1).toUpperCase() ?? drawn.highlight,
+      // the Font group's: pressed / shown as pending, so a second press turns it off
+      fontName: pending.fontName === undefined ? drawn.fontName : pending.fontName || null,
+      strike: pending.strike ?? drawn.strike,
+      superscript: pending.vertAlign === undefined ? drawn.superscript : pending.vertAlign === 'superscript',
+      subscript: pending.vertAlign === undefined ? drawn.subscript : pending.vertAlign === 'subscript',
+    }
   }
 
   /** Text nodes compared for a mixed size, at most (a long selection is not walked whole). */
@@ -58,17 +86,27 @@ export function useFastDocViewFormatting(options: {
    * Size, colour and highlight of the run at the selection's start, from computed styles (style reads only, no layout).
    * The size is blank when the sampled runs of a range differ.
    */
-  function readRunLooks(selection: Selection): { sizePt: number | null; color: string | null; highlight: string | null } {
-    const none = { sizePt: null, color: null, highlight: null }
+  /** The element of the first text in `root` (an empty paragraph: its own). */
+  function firstRunOf(root: Element): Element {
+    const walker = hostWindow.document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) if ((node as Text).data.trim() && node.parentElement) return node.parentElement
+    return root
+  }
+  function readRunLooks(selection: Selection): RunLooks {
+    const none: RunLooks = { sizePt: null, color: null, highlight: null, fontName: null, strike: false, superscript: false, subscript: false }
     if (selection.rangeCount === 0 || !host.value) return none
     const range = selection.getRangeAt(0)
     // the same run B/I/U are read from (the first character inside the selection, the caret's when collapsed)
     const element = editor.firstTextInSelection()
     if (!element || !host.value.contains(element)) return none
+    return looksOfRun(element, range)
+  }
+  /** The look of the run `element` is in; `range`: the selection whose runs' sizes are compared (null: none). */
+  function looksOfRun(element: Element, range: Range | null): RunLooks {
     const style = hostWindow.getComputedStyle(element)
     const px = parseFloat(style.fontSize)
     let sizePt: number | null = Number.isFinite(px) ? Math.round(px * 0.75 * 2) / 2 : null
-    if (!range.collapsed && sizePt != null) {
+    if (range && !range.collapsed && sizePt != null) {
       const walker = hostWindow.document.createTreeWalker(range.commonAncestorContainer, NodeFilter.SHOW_TEXT)
       const start = range.startContainer
       walker.currentNode = start
@@ -80,6 +118,16 @@ export function useFastDocViewFormatting(options: {
         if (hostWindow.getComputedStyle(node.parentElement).fontSize !== style.fontSize) { sizePt = null; break }
       }
     }
+    // strike / sub / superscript: on the run or a span around it inside the paragraph's text
+    let strike = false, superscript = false, subscript = false
+    const paragraphText = element.closest('.fast-doc-view-block-text')
+    for (let at: Element | null = element; at && at !== paragraphText && at !== host.value; at = at.parentElement) {
+      const own = hostWindow.getComputedStyle(at)
+      if (own.textDecorationLine.includes('line-through') || /linear-gradient/.test(own.backgroundImage)) strike = true
+      if (own.verticalAlign === 'super') superscript = true
+      else if (own.verticalAlign === 'sub') subscript = true
+    }
+    const fontName = style.fontFamily.split(',')[0]?.trim().replace(/^["']|["']$/g, '') || null
     let highlight: string | null = null
     // the run's own highlight: opaque backgrounds inside the paragraph's text only (not cell shading, not marks)
     const textRoot = element.closest('.fast-doc-view-block-text')
@@ -89,13 +137,19 @@ export function useFastDocViewFormatting(options: {
       const background = hostWindow.getComputedStyle(at).backgroundColor
       if (background.startsWith('rgb(')) { highlight = cssToHex(background); break }
     }
-    return { sizePt, color: cssToHex(style.color), highlight }
+    return { sizePt, color: cssToHex(style.color), highlight, fontName, strike, superscript, subscript }
   }
-  const runLooks = shallowRef<{ sizePt: number | null; color: string | null; highlight: string | null }>({ sizePt: null, color: null, highlight: null })
-  const refreshLooksSoon = useThrottleFn(refreshLooks, 80, true)
+  const runLooks = shallowRef<RunLooks>({ sizePt: null, color: null, highlight: null, fontName: null, strike: false, superscript: false, subscript: false })
+  const refreshLooksSoon = useThrottleFn(() => refreshLooks(), 80, true)
   useEventListener(hostWindow.document, 'selectionchange', refreshLooksSoon)
-  watch(options.contentVersion, () => nextTick(refreshLooks))
-  watch(options.barShown, (shown) => { if (shown) void nextTick(refreshLooks) })
+  watch(options.contentVersion, () => nextTick(() => refreshLooks()))
+  // the first rows drawn after the ribbon (the file just opened): its start's look, read once
+  const { stop: stopFirstLook } = useMutationObserver(host, () => {
+    if (runLooks.value.fontName === null) refreshLooksSoon()
+    else stopFirstLook()
+  }, { childList: true, subtree: true })
+  watch(editor.caretFormatVersion, () => nextTick(() => refreshLooks()))
+  watch(options.barShown, (shown) => { if (shown) void nextTick(() => refreshLooks()) })
 
   /** A style just applied, shown until the outline (asked again a moment after edits) catches up. */
   const appliedStyle = shallowRef<{ block: number; style: FastDocViewParagraphStyleId } | null>(null)
@@ -122,9 +176,11 @@ export function useFastDocViewFormatting(options: {
   function toggle(field: 'bold' | 'italic' | 'underline') {
     const now = editor.selectionLooks()
     editor.applyRunFormat(editor.captureFormatTarget(), { [field]: !now[field] })
+    refreshLooks()          // a caret format (nothing selected) shows pressed at once
   }
   function format(value: FastDocViewRunFormat) {
     editor.applyRunFormat(editor.captureFormatTarget(), value)
+    refreshLooks()
   }
   function applyColor(color: string) {
     if (color !== 'auto') lastColor.value = color
@@ -134,25 +190,87 @@ export function useFastDocViewFormatting(options: {
     if (highlight !== 'none') lastHighlight.value = highlight
     format({ highlight })
   }
+  /** Strikethrough on / off from what the selection shows. */
+  function toggleStrike() {
+    format({ strike: !runLooks.value.strike })
+  }
+  /** Word's Ctrl+Shift+= / Ctrl+=: superscript / subscript, again back to the baseline. */
+  function toggleVertAlign(kind: 'superscript' | 'subscript') {
+    format({ vertAlign: runLooks.value[kind] ? 'baseline' : kind })
+  }
+  function applyUnderlineStyle(style: FastDocViewUnderlineStyle) {
+    format({ underlineStyle: style })
+  }
+  function applyFontName(name: string, target = editor.captureFormatTarget()) {
+    editor.applyRunFormat(target, { fontName: name })
+    refreshLooks()
+  }
+  /** Word's Grow / Shrink Font (Ctrl+Shift+> / <): each run a step on Word's size list; runs without their own size from the size shown. */
+  function growFont(steps: number) {
+    // a caret: the size the text typed next gets (Word's step from the size shown, a pending one included)
+    if (hostWindow.getSelection()?.isCollapsed) { applyFontSize(grownFontSize(runLooks.value.sizePt ?? 11, steps)); return }
+    format({ growSteps: steps, growBaseHalfPoints: Math.round((runLooks.value.sizePt ?? 11) * 2) })
+  }
+  /** Word's Change Case (the Aa menu, Shift+F3); at a caret, the word around it. */
+  function changeCase(mode: FastDocViewCaseChange) {
+    const selection = hostWindow.getSelection()
+    if (selection?.isCollapsed) selectWordAtCaret(selection)
+    format({ changeCase: mode })
+  }
+  /**
+   * Word's Shift+F3: lowercase -> UPPERCASE -> Capitalize Each Word -> lowercase, from what the selection's text is now
+   * (its drawn start, at most a few thousand characters, is read). Mixed text goes to lowercase.
+   */
+  function cycleCase() {
+    const selection = hostWindow.getSelection()
+    if (selection?.isCollapsed) selectWordAtCaret(selection)
+    const text = (selection?.toString() ?? '').slice(0, 4000)
+    const letters = text.replace(/[^\p{L}]/gu, '')
+    // all lowercase (or no cased letters) -> upper; all uppercase -> Capitalize Each Word, or lower when that changes
+    // nothing ("A B": the cycle never sticks); anything else -> lower
+    const titled = text.toLowerCase().replace(/(^|[^\p{L}'])(\p{L})/gu, (_, before: string, letter: string) => before + letter.toUpperCase())
+    const mode: FastDocViewCaseChange = letters === letters.toLowerCase() ? 'upper'
+      : letters === letters.toUpperCase() && titled !== text ? 'title' : 'lower'
+    changeCase(mode)
+  }
+  /** Word's Change Case at a caret: the word around it (letters and digits of the caret's text node). */
+  function selectWordAtCaret(selection: Selection) {
+    const node = selection.anchorNode
+    if (!node || node.nodeType !== Node.TEXT_NODE) return
+    const data = (node as Text).data
+    const isWord = (ch: string | undefined) => !!ch && /[\p{L}\p{N}'\u05f3\u05f4]/u.test(ch)
+    let from = selection.anchorOffset, to = from
+    while (from > 0 && isWord(data[from - 1])) from--
+    while (to < data.length && isWord(data[to])) to++
+    if (from < to) selection.setBaseAndExtent(node, from, node, to)
+  }
+  /** Ctrl+D, the ribbon's launcher: the merged dialog on its Font tab (the page draws it: FastDocViewTextDialog). */
+  const openFontDialog = () => {
+    refreshLooks(true)      // the looks are not followed while the ribbon is hidden
+    options.openFontDialog()
+  }
+
   /** `target`: the selection taken before a field took the focus (the size box). */
   function applyFontSize(points: number, target = editor.captureFormatTarget()) {
     editor.applyRunFormat(target, { fontSizeHalfPoints: Math.round(points * 2) })
+    refreshLooks()
   }
   function applyStyle(style: FastDocViewParagraphStyleId) {
     const target = editor.captureFormatTarget()
     editor.applyParagraphStyle(target, style === 'Normal' ? null : style)
     // shown at once (the outline catches up a moment later and replaces it, a refused edit included)
     const block = target?.places?.[0].block ?? selectionBlock.value
-    if (block != null && target) appliedStyle.value = { block, style }
+    if (block != null && block >= 0 && target) appliedStyle.value = { block, style }
   }
 
   /** Word's Ctrl+Space (character formatting) or Home > Font eraser (`all`: the paragraphs reset to Normal too). */
   function clearFormatting(all: boolean) {
     const target = editor.captureFormatTarget()
     editor.clearFormatting(target, all)
+    refreshLooks()
     // the paragraph shown as Normal at once (the outline catches up, as applyStyle)
     const block = target?.places?.[0].block ?? selectionBlock.value
-    if (all && block != null && target) appliedStyle.value = { block, style: 'Normal' }
+    if (all && block != null && block >= 0 && target) appliedStyle.value = { block, style: 'Normal' }
   }
 
   const ACTIONS: Record<FormatShortcutId, () => void> = {
@@ -164,6 +282,12 @@ export function useFastDocViewFormatting(options: {
     'doc.format.heading3': () => applyStyle('Heading3'),
     'doc.format.normal': () => applyStyle('Normal'),
     'doc.clearFormatting': () => clearFormatting(false),
+    'doc.format.growFont': () => growFont(1),
+    'doc.format.shrinkFont': () => growFont(-1),
+    'doc.format.changeCase': cycleCase,
+    'doc.format.subscript': () => toggleVertAlign('subscript'),
+    'doc.format.superscript': () => toggleVertAlign('superscript'),
+    'doc.format.fontDialog': openFontDialog,
   }
   // On the editing host, before the window's app keys (Ctrl+B toolbar, Ctrl+U user space) and the browser's own
   // contenteditable bold / italic / underline.
@@ -181,7 +305,22 @@ export function useFastDocViewFormatting(options: {
     return keys ? `${label} (${keys})` : label
   }
 
-  return { runLooks, captureTarget: () => editor.captureFormatTarget(), looks, paragraphStyle, lastColor, lastHighlight, toggle, applyColor, applyHighlight, applyFontSize, applyStyle, clearFormatting, withKeys }
+  return {
+    runLooks, captureTarget: () => editor.captureFormatTarget(), looks, paragraphStyle, lastColor, lastHighlight, toggle, applyColor, applyHighlight,
+    applyFontSize, applyStyle, clearFormatting, withKeys, toggleStrike, toggleVertAlign, applyUnderlineStyle, applyFontName, growFont, changeCase,
+    cycleCase, openFontDialog,
+  }
+}
+
+/** What the run at the selection's start looks like (size blank when the sampled runs differ). */
+export interface RunLooks {
+  sizePt: number | null
+  color: string | null
+  highlight: string | null
+  fontName: string | null
+  strike: boolean
+  superscript: boolean
+  subscript: boolean
 }
 
 /** 'rgb(r, g, b)' as 'RRGGBB' (upper case), null when not a plain rgb colour. */

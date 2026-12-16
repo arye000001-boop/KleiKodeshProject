@@ -36,8 +36,8 @@ Ops go through `serviceCall` (MessagePack envelope, camelCase keys) - see `webvi
 - `fastDocViewPicture` `{ documentId, pictureId }` -> `{ contentType, bytes }`, or an empty result (never an error) for an unknown picture or a document no longer open: the box stays empty and nothing is logged: one picture of a rendered block, by its `<img data-word-picture>` id - the hosted app's leg. In dev the `<img>` loads `GET /fast-doc-view-picture/<documentId>/<pictureId>` on the service's HTTP host directly (tokenless; the open document id is the capability). Block HTML never carries picture bytes; **useFastDocViewPictures.ts** sets each shown picture's `src` (one request per picture, bounded source map, object URLs revoked).
 - `fastDocViewClose` `{ documentId }` -> nothing.
 - Editing (notebooks, `webview-host/notebooksApi.ts`; a .docx only, Core `FastDocViewOpenDocuments.Editing.cs`):
-  - `fastDocViewEdit` `{ documentId, action, block, offset, length, text, continuesUndoStep, endBlock, endOffset, lines, ... }` -> `{ blockCount, caretBlock, hasEdits, canUndo, canRedo, recovered, droppedEdits, unformattedRuns, skippedTables }`.
-    `action`: `start` (attach the crash journal, replay unsaved edits; `droppedEdits`: they were dropped because the file changed outside), `text` (replace `length` characters of the paragraph's
+  - `fastDocViewEdit` `{ documentId, action, block, offset, length, text, continuesUndoStep, endBlock, endOffset, lines, ... }` -> `{ blockCount, caretBlock, hasEdits, canUndo, canRedo, recovered, droppedEdits, rescuedPath, unformattedRuns, skippedTables }`.
+    `action`: `start` (attach the crash journal, replay unsaved edits; the file changed outside since: they are saved as a separate file, `rescuedPath`, from the original the first `flush` kept; `droppedEdits`: no original was kept, they were dropped), `text` (replace `length` characters of the paragraph's
     text from `offset` with `text`; `continuesUndoStep`: one undo takes it back with the previous text edit of the same
     paragraph), `split` (Enter at `offset`), `join` (with the next paragraph), `replace` (paste / typing over a selection:
     `block`/`offset` .. `endBlock`/`endOffset` becomes `lines`, one paragraph each, one undo step), `undo`, `redo`, `flush`
@@ -54,6 +54,9 @@ Ops go through `serviceCall` (MessagePack envelope, camelCase keys) - see `webvi
   - `fastDocViewSelectionText` `{ documentId, block, offset, endBlock, endOffset }` -> the plain text of that range (copy / cut,
     select-all included) as the page copy shapes it: one line per paragraph (edit offsets; hyperlink text and text boxes included),
     table cells one per line, no trailing line end, blocks clamped; tables and field / tracked-deletion paragraphs whole.
+  - `fastDocViewSelectionHtml` (same args) -> the same range as clipboard HTML, written beside the text by copy / cut over
+    paragraphs: `h1`-`h6` for heading styles, `li` in nested `ul` / `ol` for list items, `p` else (alignment, direction), each run's
+    direct formatting as an inline-styled `span`; read in batches of blocks.
   - `fastDocViewSaveEditsAsCopy` `{ documentId }` -> `{ path, textOnly }`: the rescue after `cannotOverwrite` - the held version written
     to a new file beside the original ("<name> (my version).docx", numbered when taken), the original untouched, the edits still held;
     `textOnly` when the file changed so the body no longer fits its other parts (text, tabs, breaks and direction kept, no formatting).

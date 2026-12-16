@@ -57,6 +57,20 @@ internal static class UserSpaceSearchCheck
         return 0;
     }
 
+    /// <summary>The real query language's places for find / replace: start,length, '-' = shown but not replaced.</summary>
+    private static void MatchPlaces()
+    {
+        static string Places(string query, string text) => string.Join(" ",
+            UserSpaceFolderSearchQuery.TryCompile(query, int.MaxValue, false)!.MatchSpans(text).Select(s => $"{s.Start},{s.Length}{(s.IsReplaceable ? "" : "-")}"));
+        void Same(string query, string text, string want, string name) { string got = Places(query, text); Check(got == want, $"{name}: {got}"); }
+        Same($"{Bava} {Kamma}", $"{Notes} {Bava} {Kamma}, {Notes}", "6,7", "words together are one replaceable place");
+        Same($"{Bava} {Kamma}", $"{Kamma} {Bava} {Notes} {Kamma}", "0,3- 4,3- 14,3-", "words apart or in another order are only shown");
+        Same($"{Bava} {Kamma}", $"{Bava} {Notes}", "", "a missing word: no match");
+        Same($"{Bava} \u05E8'", $"{Bava} \u05E8' {Kamma}", "0,6", "a closing geresh typed in the query is part of the place");
+        Same($"{Bava} {Kamma}", $"'{Bava} {Kamma}' {Notes}", "1,7", "a closing quotation mark is not");
+        Same("\u05D1\u05D1*", $"{Bava}. {Kamma} {Bava}", "0,3 9,3", "a pattern: each word it matches");
+    }
+
     public static int Run()
     {
         _failures = 0;
@@ -68,6 +82,8 @@ internal static class UserSpaceSearchCheck
         Ranking();
         Console.WriteLine("== LocalFileIndex pre-cap window");
         Window();
+        Console.WriteLine("== UserSpaceFolderSearchQuery match places (find / replace)");
+        MatchPlaces();
         Console.WriteLine(_failures == 0 ? "USERSPACE: PASS" : $"USERSPACE: FAIL ({_failures})");
         return _failures;
     }
@@ -192,6 +208,30 @@ internal static class UserSpaceSearchCheck
                 var excl = index.SearchUnderFolders("berachot", null, lib, [@"C:\Lib\zzz"], 0, out int exclTotal);
                 Check(exclTotal == fillers && excl.All(e => !e.Path.StartsWith(@"c:\lib\zzz\")), $"excluded folder dropped in the query ({exclTotal})");
 
+                // A typed file type, with or without the dot: its files first, then files that only hold the word.
+                index.AddOrUpdate(@"C:\Types\pdf\alef.docx");
+                index.AddOrUpdate(@"C:\Types\pdf\alef.txt");
+                index.AddOrUpdate(@"C:\Types\alef.pdf");
+                index.AddOrUpdate(@"C:\Types\bet.pdf.txt");
+                void ExpectTypes(string query, params string[] want)
+                {
+                    var got = index.Search(query, null, [@"C:\Types"], 0, out int count).Select(e => e.Path).ToList();
+                    Check(count == want.Length && got.SequenceEqual(want), $"file type '{query}': " + string.Join(" | ", got));
+                }
+                ExpectTypes("pdf", @"c:\types\alef.pdf", @"c:\types\bet.pdf.txt", @"c:\types\pdf\alef.docx", @"c:\types\pdf\alef.txt");
+                ExpectTypes(".PDF", @"c:\types\alef.pdf", @"c:\types\bet.pdf.txt");
+                ExpectTypes("alef pdf", @"c:\types\alef.pdf", @"c:\types\pdf\alef.docx", @"c:\types\pdf\alef.txt");
+                ExpectTypes("doc alef", @"c:\types\pdf\alef.docx");
+                ExpectTypes("alef html docx", @"c:\types\pdf\alef.docx");
+                var within = index.SearchWithin("alef pdf", [@"c:\types\alef.pdf", @"c:\types\pdf\alef.txt"], 0, out int withinTotal);
+                Check(withinTotal == 2 && within[0].Path == @"c:\types\alef.pdf", "file type while typing on: that type first");
+                using (var typing = new LocalFileSearchTypingSession())
+                {
+                    typing.Remember(index, "alef pdf", within);
+                    Check(typing.CandidatesFor(index, "alefb pdf") != null && typing.CandidatesFor(index, "alef pdfs") != null
+                          && typing.CandidatesFor(index, "alef pdf docx") == null, "typing on narrows, adding a second file type searches afresh");
+                }
+
                 // A live update (AddOrUpdate) writes the ordering fields too.
                 index.AddOrUpdate(@"C:\Lib\zzzz\berachot.txt");
                 var upd = index.Search("berachot", null, lib, 0, out int updTotal);
@@ -259,8 +299,17 @@ internal static class UserSpaceSearchCheck
 
     private static void FolderCheck()
     {
+        // a folder this check makes (a clean runner has no project folder there; the public documents folder exists on every
+        // Windows and any user may write it)
         string existing = @"C:\Users\Public\Documents";
-        string child = Path.Combine(existing, "KleiKodeshProject");
+        string child = Path.Combine(existing, "KhUserSpaceCheck-" + Environment.ProcessId);
+        Directory.CreateDirectory(child);
+        try { FolderCheckIn(existing, child); }
+        finally { try { Directory.Delete(child); } catch (IOException) { } }
+    }
+
+    private static void FolderCheckIn(string existing, string child)
+    {
         string Reason(string f, params string[] excl) => UserSpaceFolderCheck.Check(f, excl.ToList()).Reason;
 
         Check(UserSpaceFolderCheck.Check(child, []).Covered, "plain user folder is covered");
@@ -274,7 +323,11 @@ internal static class UserSpaceSearchCheck
         Check(Reason(Path.GetTempPath()) == "systemFolder", "temp folder -> systemFolder");
         var nonNtfs = DriveInfo.GetDrives().FirstOrDefault(d => d.IsReady && d.DriveFormat != "NTFS");
         if (nonNtfs != null)
-            Check(Reason(nonNtfs.RootDirectory.FullName) == "notIndexedDrive", $"non-NTFS {nonNtfs.Name} -> notIndexedDrive");
+        {
+            // a drive the shared index does not crawl gets its own per-volume index: covered, kept by its identity
+            var check = UserSpaceFolderCheck.Check(nonNtfs.RootDirectory.FullName, []);
+            Check(check.Covered && check.Volume is not null, $"non-NTFS {nonNtfs.Name} -> covered by its own volume index");
+        }
         else
             Console.WriteLine("  SKIP notIndexedDrive (no ready non-NTFS drive on this machine)");
     }
@@ -363,10 +416,10 @@ internal static class UserSpaceSearchCheck
             [@"C:\Lib\bavakamma.pdf", @"C:\Lib\bava\kamma\x.pdf"],
             @"C:\Lib\bava\kamma\x.pdf", @"C:\Lib\bavakamma.pdf");
 
-        // The extension is part of the name: typing "pdf" puts .pdf files above files that only
-        // sit in a folder named pdf; a name with the whole word stays first.
-        Order("extension match before folder-only match", "pdf", lib,
-            [@"C:\Lib\pdf guide.docx", @"C:\Lib\a.pdf", @"C:\Lib\pdf\x.docx"],
+        // Typing "pdf" puts the real .pdf files first (LocalFileTypeWords), then a name with the
+        // word, then files that only sit in a folder named so.
+        Order("files of the typed type first", "pdf", lib,
+            [@"C:\Lib\a.pdf", @"C:\Lib\pdf guide.docx", @"C:\Lib\pdf\x.docx"],
             @"C:\Lib\pdf\x.docx", @"C:\Lib\a.pdf", @"C:\Lib\pdf guide.docx");
         Order("name typed with its extension", "berachot.pdf", lib,
             [@"C:\Lib\berachot.pdf", @"C:\Lib\berachot.pdf.bak\x.txt"],

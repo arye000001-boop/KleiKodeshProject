@@ -1,5 +1,15 @@
 {
   "spelling": { "ignore": "Ignore", "noSuggestions": "(No spelling suggestions)", "loading": "Looking for suggestions...", "suggestions": "Suggestions" },
+  "delete": {
+    "button": "Delete notebook",
+    "title": "Delete the notebook \"{title}\"?",
+    "text": "You can move it to the Recycle Bin (and restore it from there), or delete it permanently.\nA permanent delete cannot be undone.",
+    "recycle": "Move to Recycle Bin",
+    "permanent": "Delete permanently",
+    "busy": "The notebook was not deleted: it is open in another program (Word). Close it there and try again.",
+    "noRecycleBin": "The notebook was not deleted: this drive has no Recycle Bin. It can only be deleted permanently.",
+    "failed": "Deleting the notebook failed: {message}"
+  },
   "tabTitle": "Notebook - {title}",
   "firstRunTitle": "Where should your notes be kept?",
   "firstRunText": "Each book in the catalog gets its own notebook: a Word file in the same folders as the catalog, so you can also open it from disk or in Word. Files and folders are created only once you write in a notebook.",
@@ -10,8 +20,14 @@
   "cannotEditHere": "This paragraph can't be edited here (it has a list number, a field or other special content). Open the notebook in Word to change it.",
   "saveFailed": "The notebook could not be saved: {message}",
   "openFailed": "The notebook could not be opened: {message}",
+  "openFileFailed": "The file could not be opened for editing: {message}",
   "changedOutsideKeepMine": "This notebook was changed in another program (Word) while you had unsaved changes here.\n\nOK - keep your version (it replaces the file).\nCancel - take the file's version (your unsaved changes are dropped).",
   "droppedEdits": "Unsaved changes from last time were dropped: the notebook was changed in another program since.",
+  "rescued": {
+    "title": "Your unsaved changes were kept in a separate file",
+    "text": "The file \"{name}\" was changed in another program before your changes were saved.\nThe file is shown as it is now. Your version was saved here:\n{path}",
+    "open": "Open my version"
+  },
   "fileBusy": "The notebook is open in another program (Word). Saving will try again every few seconds.",
   "cannotOverwrite": "Your version could not replace the file: images, lists or styles were changed in it too. The file's version is shown now; your version was saved beside it as {path}",
   "keepAsCopyFailed": "Your version could not replace the file, and keeping it as a separate copy failed too: {message}",

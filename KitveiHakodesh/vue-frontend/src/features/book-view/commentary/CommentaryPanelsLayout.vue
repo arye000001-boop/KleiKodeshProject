@@ -81,6 +81,8 @@ const { justClosed: bottomFilterJustClosed } = useDropdownClose(bottomFilterRef,
   toggleButton: bottomFilterButtonEl,
   // The tree holds a search input; focus moving into a WebView iframe must not shut it mid-typing.
   closeOnBlur: false,
+  // The filter rows' menus are teleported out of the popup (CommentaryScopePills).
+  ignore: ['.commentary-scope-menu'],
 })
 function onToggleBottomFilter() {
   if (bottomFilterJustClosed.value) return
@@ -158,6 +160,8 @@ function onPointerUp() {
       <div class="text-column" :class="columnClass">
         <slot name="column-top" />
         <div class="text-column-body" :class="bodyClass">
+          <!-- Beside the text, under the toolbar (the readers' side panel when it is docked). -->
+          <slot name="body-side" />
           <SplitPane v-model="panels.bottom.fraction.value" :bottom-visible="columns.bottomOpen.value">
             <template #top>
               <slot />
@@ -275,7 +279,7 @@ function onPointerUp() {
   flex: 1;
   overflow: hidden;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   min-width: 0;
   min-height: 0;
 }
@@ -286,12 +290,16 @@ function onPointerUp() {
   bottom: 6px;
   z-index: 60;
   display: flex;
-  max-width: calc(100% - var(--bottom-filter-offset, 0px) - 12px);
+  /* At most two thirds of the commentary panel's width. */
+  max-width: min(calc(100% - var(--bottom-filter-offset, 0px) - 12px), calc(100% * 2 / 3));
   overflow: hidden;
   background: var(--bg-secondary);
   border: 1px solid var(--border-color);
   border-radius: 8px;
   box-shadow: 0 4px 16px rgb(0 0 0 / 24%);
   --tree-bg: var(--bg-secondary);
+}
+.text-column-body > .split-pane {
+  min-width: 0;
 }
 </style>

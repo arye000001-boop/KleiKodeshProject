@@ -34,11 +34,12 @@ export interface FastDocViewSearchOptions {
   /** A failed step: reopens on a "source changed" error (true), else false - useFastDocViewDocument's reopenIfSourceChanged. */
   reopenIfSourceChanged?: (caught: unknown, documentId: string) => Promise<boolean>
   /**
-   * Another step source over the blocks (find / replace in editing mode: the paragraphs' own text with its options). Set:
-   * every run scans, never narrows to the previous query's hits (a longer regex may match where a shorter did not).
-   * An invalid pattern: the stepper answers an empty step that reached the end (and tells the user itself).
+   * Another step source over the blocks (find / replace in editing mode: the paragraphs' own text). Set:
+   * every run scans, never narrows to the previous query's hits (an operator sign may match where the query before did not).
    */
   stepper?: (documentId: string, text: string, fromBlock: number, maxBlocks: number) => Promise<FastDocViewSearchStep>
+  /** Whether this search reads the query now (reactive); false: another one does, and this one holds nothing. Omitted: always. */
+  isActive?: () => boolean
   /** Rows the service scans per call at most (its own cap: a step past it would leave rows unsearched). Default FAST_DOC_VIEW_SEARCH_BLOCKS_PER_STEP. */
   blocksPerStep?: number
 }
@@ -106,11 +107,14 @@ export function useFastDocViewSearch(options: FastDocViewSearchOptions) {
     return step
   }
 
+  const isActive = options.isActive ?? (() => true)
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   watch(query, (value) => {
     if (debounceTimer) clearTimeout(debounceTimer)
+    debounceTimer = null
+    if (!isActive()) return
     const delay = value.trim().length === 1 ? SINGLE_CHAR_DEBOUNCE_MS : DEBOUNCE_MS
-    debounceTimer = setTimeout(() => { debounceTimer = null; void run(value) }, delay)
+    debounceTimer = setTimeout(() => { debounceTimer = null; if (isActive()) void run(value) }, delay)
   })
   onScopeDispose(() => { if (debounceTimer) clearTimeout(debounceTimer) })
 
@@ -214,7 +218,7 @@ export function useFastDocViewSearch(options: FastDocViewSearchOptions) {
   }
   // A reopen (the file changed on disk) gives the document a new id: the query runs again on it, from the reader's block.
   watch(options.documentId, (documentId, previous) => {
-    if (documentId && previous && documentId !== previous && query.value.trim()) void run(query.value)
+    if (isActive() && documentId && previous && documentId !== previous && query.value.trim()) void run(query.value)
   })
   if (options.isIndexComplete) watch(options.isIndexComplete, (complete) => { if (complete) void recountProvisional() })
 
@@ -438,6 +442,8 @@ export function useFastDocViewSearch(options: FastDocViewSearchOptions) {
     isSearching.value = false
     isNavigationArmed = false
   }
+
+  if (options.isActive) watch(options.isActive, (active) => { if (active) void refresh(); else clear() })
 
   return { query, resultsQuery, matches, markWords, isLanguageSearch, matchCount, currentMatch, currentMatchAsBlock, isSearching, step, select, onReaderScroll, clear, refresh, recount }
 }

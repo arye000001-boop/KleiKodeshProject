@@ -84,10 +84,10 @@ public sealed class MeivinTokenizer
             case "Sequence":
                 foreach (var s in n.GetProperty("normalizers").EnumerateArray()) AddNormalizer(s);
                 break;
-            case "NFKC": _normalizers.Add(s => s.Normalize(NormalizationForm.FormKC)); break;
-            case "NFC": _normalizers.Add(s => s.Normalize(NormalizationForm.FormC)); break;
-            case "NFKD": _normalizers.Add(s => s.Normalize(NormalizationForm.FormKD)); break;
-            case "NFD": _normalizers.Add(s => s.Normalize(NormalizationForm.FormD)); break;
+            case "NFKC": _normalizers.Add(s => UnicodeNormalizer.Normalize(s, NormalizationForm.FormKC)); break;
+            case "NFC": _normalizers.Add(s => UnicodeNormalizer.Normalize(s, NormalizationForm.FormC)); break;
+            case "NFKD": _normalizers.Add(s => UnicodeNormalizer.Normalize(s, NormalizationForm.FormKD)); break;
+            case "NFD": _normalizers.Add(s => UnicodeNormalizer.Normalize(s, NormalizationForm.FormD)); break;
             case "Replace":
                 var p = n.GetProperty("pattern");
                 string content = n.GetProperty("content").GetString()!;
@@ -107,11 +107,7 @@ public sealed class MeivinTokenizer
         }
     }
 
-    public static MeivinTokenizer FromFile(string path)
-    {
-        using var doc = JsonDocument.Parse(File.ReadAllBytes(path));
-        return new MeivinTokenizer(doc.RootElement);
-    }
+    public static MeivinTokenizer FromJson(JsonElement root) => new(root);
 
     /// <summary>Token ids with the template's specials; <paramref name="maxTokens"/> truncates on
     /// the right keeping the specials (the total counts them).</summary>

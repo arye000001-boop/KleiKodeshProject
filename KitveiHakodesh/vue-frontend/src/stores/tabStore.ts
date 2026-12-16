@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch, nextTick, toRaw } from 'vue'
 import { lsGet, lsSet } from '@/utils/persistence'
+import { announceSharedChange, onSharedChange, withSharedLock } from '@/webview-host/sharedData'
 import { useCoalescedWrite } from '@/composables/useCoalescedWrite'
 import { capturePositionsForTab } from '@/webview-host/persistenceFlush'
 import { tabsListKey } from './workspaceStore'
@@ -26,6 +27,9 @@ import {
   togglePin,
   isLibraryDependent,
   type RecentLocation,
+  type RecentSyncBase,
+  mergeRecentLocations,
+  recentSyncBase,
 } from './recentLocations'
 import {
   isHistoryWorthy,
@@ -47,7 +51,7 @@ import {
   canGoBack as historyCanGoBack,
   canGoForward as historyCanGoForward,
 } from './navHistory'
-import { useBookViewStore } from './bookViewStore'
+import { useBookViewStore, type DocumentGuard } from './bookViewStore'
 import {
   navigatesDestinationsInPlace,
   hasNativeChromeTabs,
@@ -92,6 +96,8 @@ export interface Tab {
   localFileHbPath?: string // in-memory only — a HebrewBooks PDF's file on disk (the in-document search reads it)
   localFileName?: string
   localFilePath?: string // persisted — local file path (for local PDF / Word / HTML files)
+  editingFile?: string // persisted — the .docx this tab edits (fastDocViewFileEditing.ts); another file in the tab is read
+  readingFile?: string // persisted — the .docx this tab was left reading, though another tab may edit it
   localFileHbBookId?: string // persisted — HebrewBooks book ID (for cache restore / re-download)
   localFileHbBookTitle?: string // persisted — HebrewBooks book title (used as cache filename)
   localFileConverting?: boolean // in-memory only — true while Word conversion is in progress
@@ -159,6 +165,12 @@ export interface Tab {
   // Text typed into the FTS box but not searched, saved when the page unmounts on a tab switch so the
   // box shows it again on return (issue #416). Persisted; dropped by a fresh navigation to /search.
   searchDraft?: string
+  // What the search page and the notebooks page showed when the tab last left them. Where every page
+  // opens in the one tab (Word, dev), the nav button brings it back (applyTabPatch). Persisted.
+  lastSearchQuery?: string
+  lastNotebook?: { bookId: number; title: string }
+  // Text left in a page's search box, by box (useTabText `persist`). Persisted.
+  boxTexts?: Record<string, string>
   // Seed query for the book-catalog page (route '/books'), pushed from the VSTO
   // host's "חיפוש ספר בכתבי הקודש" context menu. BookCatalogPage reads this on mount
   // into its reactive searchQuery. Kept separate from searchQuery, which the FTS page owns.
@@ -173,6 +185,9 @@ export interface Tab {
   // switch, Back/Forward or a session reload returns to it. Persisted. A fresh navigation to the page
   // (nav button, home tile) clears it (applyTabPatch), and a new tab never has it.
   catalogBrowseCategoryId?: number
+  // The same two for the notebooks page (route '/notebooks', the catalog too): one tab can show both.
+  notebooksBrowseCategoryId?: number
+  notebooksSearchQuery?: string
   // The commentary panels around a PDF or a document (useDocumentCommentaryPanels): open, linked
   // book, commentator, place. Persisted with the tab (session restore, tab switch); cleared when
   // the tab shows another file or page.
@@ -180,6 +195,8 @@ export interface Tab {
   // The same for the UserSpace page (route '/user-space'): one step key per folder on the path
   // (useUserSpace.pathKeys).
   userSpaceBrowsePath?: string[]
+  // And the root pills its search was narrowed to (userSpaceRootKey).
+  userSpaceRootKeys?: string[]
   // The User Space search page (or the HebrewBooks search page, the same model) was opened fresh and has not searched since: a reload shows it blank, not with the tab's stored search. Persisted; cleared by a search, Back/Forward and a recent entry.
   userSpaceSearchBlank?: boolean
   // Query for the local-file-search page (route '/file-search'), saved so the input
@@ -335,6 +352,8 @@ const WATCHED_FIELDS = [
   'route',
   'localFileName',
   'localFilePath',
+  'editingFile',
+  'readingFile',
   'localFileHbBookId',
   'localFileHbBookTitle',
   'isOtzariaAddin',
@@ -343,13 +362,19 @@ const WATCHED_FIELDS = [
   'bookId',
   'searchQuery',
   'searchDraft',
+  'lastSearchQuery',
+  'lastNotebook',
+  'boxTexts',
   'catalogQuery',
   'booksSearchQuery',
   'hebrewBooksSearchQuery',
   'fileSearchQuery',
   'catalogBrowseCategoryId',
+  'notebooksBrowseCategoryId',
+  'notebooksSearchQuery',
   'documentCommentaryPanels',
   'userSpaceBrowsePath',
+  'userSpaceRootKeys',
   'userSpaceSearchBlank',
   'tocPath',
   'splitOf',
@@ -360,7 +385,7 @@ const WATCHED_FIELDS = [
 ] as const satisfies readonly (keyof Tab)[]
 
 /** Drops every field that must not outlive the process. */
-function withoutTransientFields(tab: Tab): Tab {
+export function withoutTransientFields(tab: Tab): Tab {
   const copy = { ...tab }
   for (const field of TRANSIENT_FIELDS) delete copy[field]
   return copy
@@ -414,7 +439,13 @@ export const useTabStore = defineStore('tabs', () => {
   const focusedWindow = ref('')
   // A new extra window takes the lowest number not in use: a closed window's number is free
   // again (each number keeps its window's size and place in the saved settings).
+  // First a number held for the window to come: the last window's that closed, or the one the waiting tabs
+  // were saved in. It gets back what is kept by window number (the side panel's pages, the window's place).
+  let heldWindowKey = ''
   function freeWindowKey(): string {
+    const held = heldWindowKey
+    heldWindowKey = ''
+    if (held && !(held in activeByWindow.value)) return held
     let n = 1
     while (String(n) in activeByWindow.value) n++
     return String(n)
@@ -533,7 +564,7 @@ export const useTabStore = defineStore('tabs', () => {
    * fullscreen) openTab would replace the tab being read.
    */
   function openTabAt(entry: Tab, position: LocationPosition | undefined, windowKey: string, index: number, keepPin = false, split?: SplitPaneSnapshot) {
-    if (!hasNativeChromeTabs || isWindowFullscreen()) return
+    if (!hasNativeChromeTabs || isWindowFullscreen(windowKey)) return
     const { id: _id, pinned, windowKey: _window, ...fields } = entry
     const patch: Omit<Tab, 'id'> = { ...fields, windowKey }
     if (keepPin && pinned) patch.pinned = true
@@ -753,7 +784,10 @@ export const useTabStore = defineStore('tabs', () => {
     const next = { ...activeByWindow.value }
     if (left.length === 0) {
       if (windowKey !== '' || mainWindowClosed) {
-        if (windowKey !== '') delete next[windowKey]
+        if (windowKey !== '') {
+          delete next[windowKey]
+          if (Object.keys(next).every((k) => k === '')) heldWindowKey = windowKey
+        }
         else next[''] = ''
         activeByWindow.value = next
         // The reader carries on in another window still open.
@@ -826,9 +860,14 @@ export const useTabStore = defineStore('tabs', () => {
   // lives separately again in navHistory.ts.
   const recentLocations = ref<RecentLocation[]>([])
   let recentStampTick = 0
+  /** The recents list as this page last synced it: the base of syncRecents' three-way merge. */
+  let recentSyncBaseMap = new Map<string, RecentSyncBase>()
 
   function nextRecentStamp(): number {
-    return ++recentStampTick
+    // Clock-based (still strictly rising): the recents list is shared with the Word pane, a
+    // separate page with its own counter, and both must order visits on one timeline.
+    recentStampTick = Math.max(recentStampTick + 1, Date.now())
+    return recentStampTick
   }
 
   // Monotonic counter for Tab.navNonce — see its declaration.
@@ -872,6 +911,7 @@ export const useTabStore = defineStore('tabs', () => {
       // A host without a tab strip shows one window only; a launch that starts with the main
       // window hidden (the calendar on its own, window.__khsStartHidden) opens no other window -
       // their tabs wait in the main window for when it is shown.
+      if (window.__khsStartHidden) heldWindowKey = tabs.value.map((tab) => tab.windowKey ?? '').filter(Boolean).sort((a, b) => Number(a) - Number(b))[0] ?? ''
       if (!hasNativeChromeTabs || window.__khsStartHidden) for (const tab of tabs.value) delete tab.windowKey
       const windows: Record<string, string> = { '': '' }
       for (const tab of tabs.value) {
@@ -886,6 +926,7 @@ export const useTabStore = defineStore('tabs', () => {
         for (const tab of tabs.value) if (tab.windowKey === first) delete tab.windowKey
         windows[''] = windows[first]!
         delete windows[first]
+        heldWindowKey = first
       }
       activeByWindow.value = windows
       // A second pane whose host did not come back (or was saved in another window) is settled now, before the first render.
@@ -916,8 +957,10 @@ export const useTabStore = defineStore('tabs', () => {
     // Recents live in IDB, so they arrive after the synchronous restore above. They
     // are locations, not tabs, so there is nothing to reconcile against the live
     // list — only the stamp counter has to resume above the highest one loaded.
-    void loadRecentLocations(wsId).then((saved) => {
+    // Keyed by the workspace, not the window: the Word pane and the desktop app share one list.
+    void loadRecentLocations(wsStore.activeId).then((saved) => {
       recentLocations.value = saved
+      recentSyncBaseMap = recentSyncBase(saved)
       recentStampTick = saved.reduce((max, l) => Math.max(max, l.recentStamp ?? 0), 0)
 
       // Seed each restored tab's Back/Forward stack with where it currently is, so
@@ -1125,6 +1168,8 @@ export const useTabStore = defineStore('tabs', () => {
   function showLocationWithoutRecording(tab: Tab, location: NavLocation) {
     const patch = tabPatchForLocation(location)
     applyLocationPosition(patch, location)
+    rememberLeftPage(tab)
+    dropDraftOfOtherSearch(tab, patch)
     // Same rule as applyTabPatch: the outgoing document's pending jump must not
     // survive into the location we step to. Without this, Back from a book opened
     // at a line (commentary header, word link) applied THAT book's line index to
@@ -1154,6 +1199,7 @@ export const useTabStore = defineStore('tabs', () => {
 
   /** Sends a tab home without recording a frame — the "nothing left to show" fallback. */
   function showHomeWithoutRecording(tab: Tab) {
+    rememberLeftPage(tab)
     Object.assign(tab, HOME_PATCH)
   }
 
@@ -1359,21 +1405,55 @@ export const useTabStore = defineStore('tabs', () => {
 
   // Locations are plain data, so the list persists whole. Deep watch: positions are
   // folded into existing entries in place by captureCurrentPosition.
+  // The list is shared with the Word pane (another page on the same profile), which writes it
+  // too: every save merges into what is stored (mergeRecentLocations) instead of replacing it,
+  // and takes the merged list back, so a visit in either place lands on top in both.
   let pendingRecentsWorkspaceId = ''
+  const recentsSignature = (list: RecentLocation[]) =>
+    list.map((l) => `${locationKey(l)}|${l.lastVisitedAt}|${l.pinned ? 1 : 0}`).join('\n')
+  // One page at a time: the list is read, merged and saved in steps.
+  const syncRecents = (wsId: string, write: boolean) => withSharedLock('recents', () => syncRecentsLocked(wsId, write))
+  async function syncRecentsLocked(wsId: string, write: boolean): Promise<void> {
+    const before = recentLocations.value
+    const stored = await loadRecentLocations(wsId)
+    const merged = mergeRecentLocations(before, stored, recentSyncBaseMap)
+    if (write) {
+      await saveRecentLocations(wsId, merged)
+      // Only a real difference: the save that follows taking another page's list must not answer it back.
+      if (recentsSignature(merged) !== recentsSignature(stored)) announceSharedChange('recents')
+    }
+    // The base is what this page holds from now on: the merged list when it takes it, else
+    // its own (then the stored list already has this page's changes, and the next merge adds
+    // only what this page does after this point).
+    const take = wsId === useWorkspaceStore().activeId && recentLocations.value === before
+      && recentsSignature(merged) !== recentsSignature(before)
+    recentSyncBaseMap = recentSyncBase(take ? merged : before)
+    // A change made meanwhile is left alone: its own save merges again.
+    if (!take) return
+    recentLocations.value = merged
+    recentStampTick = Math.max(recentStampTick, merged.reduce((max, l) => Math.max(max, l.recentStamp ?? 0), 0))
+  }
   // The put's promise is handed back so a host flush can wait for it to land.
-  const recentsWrite = useCoalescedWrite(() =>
-    saveRecentLocations(pendingRecentsWorkspaceId, recentLocations.value),
-  )
+  const recentsWrite = useCoalescedWrite(() => syncRecents(pendingRecentsWorkspaceId, true))
   watch(
     recentLocations,
     () => {
-      const wsId = useWorkspaceStore().storageId
+      // The workspace's id, not this window's: every window and the Word pane share one list.
+      const wsId = useWorkspaceStore().activeId
       if (pendingRecentsWorkspaceId !== wsId) recentsWrite.flush()
       pendingRecentsWorkspaceId = wsId
       recentsWrite.schedule()
     },
     { deep: true },
   )
+
+  // Another page's visits are picked up when it says so (its own pending save merges them).
+  async function reloadSharedRecents(): Promise<void> {
+    const flushed = recentsWrite.flush()
+    if (flushed) await flushed
+    else await syncRecents(useWorkspaceStore().activeId, false)
+  }
+  onSharedChange('recents', reloadSharedRecents)
 
   const activeTab = computed(
     (): Tab => tabs.value.find((t) => t.id === activeTabId.value) ?? tabs.value[0]!,
@@ -1460,7 +1540,7 @@ export const useTabStore = defineStore('tabs', () => {
    * restore both land in one tab as a result.
    */
   function openTab(partial: Omit<Tab, 'id'>) {
-    if (!hasNativeChromeTabs || isWindowFullscreen()) {
+    if (!hasNativeChromeTabs || isWindowFullscreen(partial.windowKey ?? focusedWindow.value)) {
       updateActiveTab({ ...partial, navNonce: nextNavNonce() })
       return activeTab.value
     }
@@ -1575,14 +1655,24 @@ export const useTabStore = defineStore('tabs', () => {
    * The dirty check asks the tab's live PDF viewer (its registered bridge); a tab
    * whose page is not mounted has nothing unsaved.
    */
-  function guardPdfClose(candidates: Tab[], retry: () => void): boolean {
+  function guardPdfClose(candidates: Tab[], retry: () => void, leavingOnly = false): boolean {
     const bookViewStore = useBookViewStore()
+    const closing = candidates.map((t) => t.id)
+    // A .docx's edits stay held while the tab shows something else: only closing the tab asks about them.
+    const documentsOf = (t: Tab): DocumentGuard[] => leavingOnly ? [] : bookViewStore.unsavedDocuments(t.id, closing)
     const dirty = candidates.filter(
-      (t) => !approvedPdfClose.has(t.id) && bookViewStore.hasUnsavedPdfChanges(t.id),
+      (t) => !approvedPdfClose.has(t.id) && (bookViewStore.hasUnsavedPdfChanges(t.id) || documentsOf(t).length > 0),
     )
     if (dirty.length === 0) return false
+    // One file in several of the tabs is named (and saved) once; the answer still holds for each of them.
+    const named = new Set<string>()
+    const toSave = dirty.map((t) => {
+      const titles = bookViewStore.hasUnsavedPdfChanges(t.id) ? [t.title || t.localFileName || ''] : []
+      for (const document of documentsOf(t)) if (!named.has(document.key)) { named.add(document.key); titles.push(document.title) }
+      return { id: t.id, titles }
+    }).filter(({ titles }) => titles.length > 0)
     bookViewStore.requestPdfCloseConfirm(
-      dirty.map((t) => t.title || t.localFileName || ''),
+      toSave.flatMap(({ titles }) => titles),
       () => {
         for (const t of dirty) approvedPdfClose.add(t.id)
         try {
@@ -1596,7 +1686,7 @@ export const useTabStore = defineStore('tabs', () => {
           for (const t of dirty) approvedPdfClose.delete(t.id)
         }
       },
-      dirty.length === 1 ? dirty[0]!.id : null,
+      toSave.length === 1 ? toSave[0]!.id : null,
     )
     return true
   }
@@ -1604,11 +1694,12 @@ export const useTabStore = defineStore('tabs', () => {
   /** The same guard for a tab that stays open but leaves its PDF (switch tab, navigate, Back). */
   function guardPdfLeave(tabId: string, retry: () => void): boolean {
     const tab = tabs.value.find((t) => t.id === tabId)
-    return !!tab && guardPdfClose([tab], retry)
+    return !!tab && guardPdfClose([tab], retry, true)
   }
 
   /** Post-close cleanup shared by every close path. */
   function releasePdfCloseState(id: string) {
+    useBookViewStore().releaseDocumentGuards(id, approvedPdfClose.has(id))
     approvedPdfClose.delete(id)
   }
 
@@ -1719,6 +1810,29 @@ export const useTabStore = defineStore('tabs', () => {
     return freshSearchTabs.delete(tabId)
   }
 
+  /** The tab is about to show something else: keep what its search or notebooks page showed. */
+  function rememberLeftPage(tab: Tab) {
+    if (tab.route === '/search') tab.lastSearchQuery = tab.searchQuery
+    else if (tab.route === '/notebooks')
+      tab.lastNotebook = tab.bookId === undefined ? undefined : { bookId: tab.bookId, title: tab.title }
+  }
+
+  /** Unsearched text belongs to the search it was typed over: arriving at another search drops it. */
+  function dropDraftOfOtherSearch(tab: Tab, patch: Partial<Omit<Tab, 'id'>>) {
+    if (patch.route === '/search' && tab.route !== '/search' && patch.searchQuery !== tab.lastSearchQuery) delete tab.searchDraft
+  }
+
+  /**
+   * Word and dev: every page opens in the one tab, so a nav button returns to a page as a tab switch
+   * does elsewhere - as it was left. The pages restore the rest from the tab's saved fields.
+   */
+  function returnToLeftPage(tab: Tab, patch: Partial<Omit<Tab, 'id'>>): Partial<Omit<Tab, 'id'>> {
+    delete tab.userSpaceSearchBlank
+    if (patch.route === '/search' && !patch.searchQuery) return { ...patch, searchQuery: tab.lastSearchQuery }
+    if (patch.route === '/notebooks' && patch.bookId === undefined && tab.lastNotebook) return { ...patch, ...tab.lastNotebook }
+    return patch
+  }
+
   function applyTabPatch(tab: Tab, patch: Partial<Omit<Tab, 'id'>>) {
     // A PDF tab moving to another document or page type: its unsaved edits ask first.
     const leavingPdf =
@@ -1726,6 +1840,12 @@ export const useTabStore = defineStore('tabs', () => {
     if (leavingPdf && guardPdfLeave(tab.id, () => applyTabPatch(tab, patch))) return
     const navigating = isNavigationPatch(patch)
     if (navigating) leaveLocation(tab.id)
+    const changesPage = patch.route !== undefined && patch.route !== tab.route
+    if (changesPage) {
+      rememberLeftPage(tab)
+      if (navigatesDestinationsInPlace && !restoringLocation) patch = returnToLeftPage(tab, patch)
+      dropDraftOfOtherSearch(tab, patch)
+    }
 
     // Identity changed, so the outgoing document's position state is stale by
     // definition (see IDENTITY_FIELDS / POSITION_FIELDS). Clear it before the merge
@@ -1739,7 +1859,8 @@ export const useTabStore = defineStore('tabs', () => {
 
     // Entering a search page by a fresh navigation (nav menu, home tile, address bar) shows it
     // blank; Back/Forward and tab switches never come through here, so they restore the last search.
-    if (!restoringLocation && patch.route !== undefined && patch.route !== tab.route && !patch.searchQuery
+    // Not where pages open in place (returnToLeftPage).
+    if (!navigatesDestinationsInPlace && !restoringLocation && patch.route !== undefined && patch.route !== tab.route && !patch.searchQuery
         && (patch.route === '/search' || patch.route === '/user-space-search' || patch.route === '/hebrewbooks-search')) {
       freshSearchTabs.add(tab.id)
       // The old query would keep the page out of its blank (options card) state.
@@ -1756,10 +1877,18 @@ export const useTabStore = defineStore('tabs', () => {
     if ((patch.route !== undefined && patch.route !== tab.route) || (patch.localFilePath !== undefined && patch.localFilePath !== tab.localFilePath)) {
       delete tab.documentCommentaryPanels
     }
-    if (patch.route !== undefined && patch.route !== tab.route) {
-      if (patch.route === '/books' || patch.route === '/notebooks') delete tab.catalogBrowseCategoryId
-      if (patch.route === '/user-space') delete tab.userSpaceBrowsePath
+    if (changesPage && !navigatesDestinationsInPlace) {
+      if (patch.route === '/books') delete tab.catalogBrowseCategoryId
+      if (patch.route === '/notebooks') delete tab.notebooksBrowseCategoryId
+      if (patch.route === '/user-space') {
+        delete tab.userSpaceBrowsePath
+        delete tab.userSpaceRootKeys
+        // A new object: a duplicated or closed tab's copy shares this one.
+        if (tab.boxTexts) tab.boxTexts = { ...tab.boxTexts, 'user-space': '' }
+      }
     }
+    // A folder to open the catalog at: the query left in the catalog's box would cover it.
+    if (patch.catalogCategoryId !== undefined) delete tab.booksSearchQuery
     // The notebooks page shows a notebook when the tab has a bookId: arriving without one (nav button, home tile, the
     // notebook's back button - also from a notebook on the same route) opens the notebooks' catalog.
     if (patch.route === '/notebooks' && patch.bookId === undefined) delete tab.bookId
@@ -1782,9 +1911,24 @@ export const useTabStore = defineStore('tabs', () => {
     if (tab) applyTabPatch(tab, patch)
   }
 
+  // Tabs a page is drawn on outside the tab list (the rail's side panel, navSidePanelTabs): what the
+  // page saves on its tab by id reaches them, and nothing else here ever sees them.
+  const standInTabs = new Map<string, Tab>()
+  function addStandInTab(tab: Tab) {
+    standInTabs.set(tab.id, tab)
+  }
+  function removeStandInTab(tabId: string) {
+    standInTabs.delete(tabId)
+  }
+  /** The tab a page is drawn on: an open tab or a side panel stand-in; undefined once closed. */
+  function tabOrStandIn(tabId: string): Tab | undefined {
+    return tabs.value.find((t) => t.id === tabId) ?? standInTabs.get(tabId)
+  }
+
   function updateTab(tabId: string, patch: Partial<Omit<Tab, 'id'>>) {
     const tab = tabs.value.find((t) => t.id === tabId)
     if (tab) applyTabPatch(tab, patch)
+    else if (standInTabs.has(tabId)) Object.assign(standInTabs.get(tabId)!, patch)
   }
 
   /**
@@ -1862,10 +2006,11 @@ export const useTabStore = defineStore('tabs', () => {
     return tabs.value.find((t) => t.id === tab.id) ?? tab
   }
 
-  /** True when the tab's PDF has edits that would be lost: such a tab does not move. */
+  /** True when the tab (or its second pane) has edits that would be lost, a PDF's or a .docx's: such a tab does not move. */
   function hasUnsavedEdits(id: string): boolean {
+    const bookViewStore = useBookViewStore()
     const pane = splitPaneOf(id)
-    return useBookViewStore().hasUnsavedPdfChanges(id) || (!!pane && useBookViewStore().hasUnsavedPdfChanges(pane.id))
+    return [id, ...(pane ? [pane.id] : [])].some((one) => bookViewStore.unsavedTitles(one).length > 0)
   }
 
   // Home is not unique: every "new tab" gesture gets its own home tab, exactly as a
@@ -1983,6 +2128,9 @@ export const useTabStore = defineStore('tabs', () => {
     captureCurrentPosition,
     updateActiveTab,
     updateTab,
+    addStandInTab,
+    removeStandInTab,
+    tabOrStandIn,
     updateTabWithoutHistory,
     stampPlaceholderFile,
     openNewHomeTab,

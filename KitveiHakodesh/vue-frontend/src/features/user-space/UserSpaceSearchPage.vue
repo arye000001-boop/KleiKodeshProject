@@ -6,7 +6,7 @@ import { useIsInNavSidePanel } from '@/layout/useNavSidePanel'
 import { watchDebounced } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { usePaneNavigation } from '@/composables/usePaneNavigation'
-import { OPENS_ALWAYS_IN_NEW_TAB } from '@/composables/useOpenInNewTab'
+import { searchResultOpensNewTab } from '@/composables/useOpenInNewTab'
 import { useSettingsStore } from '@/stores/settingsStore'
 import type { CategoryNode } from '@/features/book-catalog/bookCatalogTree'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -22,7 +22,7 @@ import { useFullTextSearchPanelsClose } from '@/features/full-text-search/useFul
 import type { FullTextSearchSortOrder } from '@/features/full-text-search/fullTextSearchTypes'
 import { useUserSpace } from './useUserSpace'
 import { useFolderTextSearch } from './useFolderTextSearch'
-import { pickFolder, userSpaceSearch, type UserSpaceSearchRoot } from '@/webview-host/bridge'
+import { navigatesDestinationsInPlace, pickFolder, userSpaceSearch, type UserSpaceSearchRoot } from '@/webview-host/bridge'
 import { lsDelete, lsGet, lsSet } from '@/utils/persistence'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { parseSearchQuery } from '@/features/full-text-search/useFullTextSearchFilters'
@@ -33,6 +33,7 @@ import { buildFolderSearchResultTree, type FolderIds } from './folderSearchResul
 import { categoryCheckStates } from '@/features/full-text-search/fullTextSearchFilterTree'
 import { isSameOrUnder, scopeKey, scopeMatcher, type SearchScope } from './folderSearchScope'
 import { useTabStore } from '@/stores/tabStore'
+import { searchPageStateId } from '@/stores/tabStatePersistence'
 import FolderTextSearchResultsList from './FolderTextSearchResultsList.vue'
 import SearchStageRow from '@/features/full-text-search/SearchStageRow.vue'
 import { useSearchResultsKeyboard } from '@/features/full-text-search/useSearchResultsKeyboard'
@@ -55,12 +56,18 @@ const paneNavigation = usePaneNavigation()
 const hostWindow = useHostWindow()
 const inSidePanel = useIsInNavSidePanel()
 const tabId = paneNavigation.activeTabId
+const stateId = searchPageStateId('us', tabId, navigatesDestinationsInPlace)
 const settings = useSettingsStore()
 const { ROOT, ensureLoaded, unload, load, pathOf, folderNode } = useUserSpace()
 /** The folder the folder button picked, shown on top of the filter tree; null = none. */
 const pickedNode = shallowRef<CategoryNode | null>(null)
 /** The filter tree's top rows: the picked folder, then the UserSpace roots. */
-const filterRoots = computed(() => (pickedNode.value ? [pickedNode.value, ...ROOT.value.children] : ROOT.value.children))
+// Folders an index covers are searched first, the others after them: the filter lists them in that order.
+const filterRoots = computed(() => {
+  const roots = pickedNode.value ? [pickedNode.value, ...ROOT.value.children] : ROOT.value.children
+  const indexed = (n: CategoryNode) => { const p = pathOf(n); return !!p && folderIndexes.value.some((i) => isSameOrUnder(p, i.folder)) }
+  return [...roots.filter(indexed), ...roots.filter((n) => !indexed(n))]
+})
 const folderSearch = useFolderTextSearch(tabId)
 const tabStore = useTabStore()
 const localFileStore = useLocalFileStore()
@@ -85,7 +92,6 @@ const searchQuery = ref('')
 // The results' zoom, highlight and keyboard are the library search's (shared with FullTextSearchPage).
 const zoom = ref<number>(ZOOM_CONFIG.DEFAULT)
 const isSearchActive = computed(() => paneNavigation.activeTab?.route === '/user-space-search')
-useZoomHandler({ zoom, enabled: isSearchActive })
 watch(isSearchActive, (active) => { if (active) void refreshIndexes() })
 const resultsListRef = ref<InstanceType<typeof FolderTextSearchResultsList> | null>(null)
 function onResultsKeydown(event: KeyboardEvent): boolean {
@@ -106,8 +112,8 @@ watch(sortOrder, async (order) => {
   folderSearch.setOrder(order === 'relevance' ? 'relevance' : 'arrival')
   if (sortFromSavedState) { sortFromSavedState = false; return }
   forgetScroll()   // the rows are in another order: the saved place no longer points at the same hit
-  const existing = (await tabStore.getTabViewState(tabId)) ?? {}
-  tabStore.setTabViewState(tabId, { ...existing, searchSortOrder: order })
+  const existing = (await tabStore.getTabViewState(stateId)) ?? {}
+  tabStore.setTabViewState(stateId, { ...existing, searchSortOrder: order })
 })
 const searched = ref(false)
 const isFilterOpen = ref(false)
@@ -120,6 +126,8 @@ const showOptionsCard = computed(() => !searched.value && !isOptionsOpen.value &
 const searchBarRef = ref<InstanceType<typeof FullTextSearchBar> | null>(null)
 const filterPanelRef = ref<HTMLElement | null>(null)
 const layoutRef = ref<InstanceType<typeof FullTextSearchLayout> | null>(null)
+// On this page's own element, like the library search: each open search zooms only its own results.
+useZoomHandler({ zoom, target: computed(() => (layoutRef.value?.$el as HTMLElement | undefined) ?? null), enabled: isSearchActive })
 const optionsPanelRef = computed(() => (layoutRef.value?.optionsPanel ?? null) as HTMLElement | null)
 // In the card the filter toggle is the card's own button beside the bar (as on the library search).
 const cardFilterBtnRef = computed(() => layoutRef.value?.cardFilterEl ?? null)
@@ -148,6 +156,7 @@ async function onFolderSearch(q: string) {
   if (!folder) return
   // The picked folder joins the filter tree on top, checked; the UserSpace roots go unchecked.
   const node = folderNode(folder)
+  pickedByButton = true
   pickedNode.value = ROOT.value.children.includes(node) ? null : node
   uncheckAll()
   const folders = new Set(uncheckedFolderIds.value)
@@ -214,6 +223,8 @@ function searchScope(): { folders: string[]; skipped: string[] } {
     else node.children.forEach(walk)
   }
   filterRoots.value.forEach((root) => root.children.forEach(walk))
+  // Saved unchecked folders not opened yet (not in the tree): skipped all the same.
+  skipped.push(...savedFolderPaths.value)
   return { folders, skipped }
 }
 
@@ -221,7 +232,7 @@ function fileName(path: string): string {
   return path.substring(Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/')) + 1)
 }
 
-/** Opens the file in FastDocView at the hit paragraph (a PDF page hit: the PDF reader at the page), in the results' own tab (Back returns to them); from the side panel in a new tab, so the results stay. */
+/** Opens the file in FastDocView at the hit paragraph (a PDF page hit: the PDF reader at the page), in the current tab or a new one (the search bar's toggle, Ctrl / ⌘ flips it). */
 async function openHit(path: string, blockIndex: number, isNote = false, isPdfPage = false, openInNewTab = false) {
   try {
     await openHitTab(path, blockIndex, isNote, isPdfPage, openInNewTab)
@@ -232,17 +243,18 @@ async function openHit(path: string, blockIndex: number, isNote = false, isPdfPa
 }
 
 async function openHitTab(path: string, blockIndex: number, isNote: boolean, isPdfPage: boolean, openInNewTab: boolean) {
-  // User space FTS hits always open their own tab in the desktop app (OPENS_ALWAYS_IN_NEW_TAB).
-  openInNewTab ||= OPENS_ALWAYS_IN_NEW_TAB
+  // The search bar's toggle picks a plain click's tab, Ctrl/middle-click the other (searchResultOpensNewTab) - in the side
+  // panel too, where the current tab is the main area's active tab (openTargetTabId).
+  openInNewTab = searchResultOpensNewTab(openInNewTab)
   const name = fileName(path)
   const dot = name.lastIndexOf('.')
   const title = dot > 0 ? name.substring(0, dot) : name
   if (isPdfPage) {
-    // The same rule as a document: the results' own tab (Back returns to them), a new tab for Ctrl / ⌘ or the side panel.
+    // The same rule as a document: the current tab (Back returns to the results) or a new tab, as the toggle and Ctrl / ⌘ say.
     // The search's query goes in the PDF's search bar, so the hit shows marked (the bar reads the same query language).
     const searched = folderSearch.searchedWith()
     const pdf = { route: '/pdf-view' as const, title, localFileName: name, localFilePath: path, pdfInitialPage: blockIndex, pdfInitialSearch: searched ?? undefined }
-    const pdfTabId = inSidePanel || openInNewTab
+    const pdfTabId = openInNewTab
       ? paneNavigation.openTab(pdf).id
       : (tabStore.updateTab(paneNavigation.openTargetTabId, { ...pdf, localFileVirtualUrl: undefined, isOtzariaAddin: false }), paneNavigation.openTargetTabId)
     await localFileStore.restoreTab(pdfTabId)
@@ -254,8 +266,8 @@ async function openHitTab(path: string, blockIndex: number, isNote: boolean, isP
   const opened = folderSearch.searchedWith()
   const hitState = { fastDocViewBlockIndex: blockIndex, fastDocViewBlockOffset: 0, fastDocViewPagesView: false, ...(opened ? { fastDocViewPendingSearch: { ...opened, inNotes: isNote, keepFocus: inSidePanel } } : {}) }
   // The page reads its start block from the tab's view state when it mounts, so the state is written BEFORE the tab navigates.
-  if (inSidePanel || openInNewTab) {
-    // Ctrl / ⌘ held, or the results stay beside the document: a NEW tab, opened complete (one history frame - a bare tab patched afterwards left a blank first frame).
+  if (openInNewTab) {
+    // A NEW tab, opened complete (one history frame - a bare tab patched afterwards left a blank first frame).
     const targetTabId = paneNavigation.openTab(destination).id
     await tabStore.setTabViewState(targetTabId, hitState)
     return
@@ -315,12 +327,17 @@ function checkAll() {
   uncheckedFilePaths.value = new Set()
   uncheckedFolderIds.value = new Set()
   uncheckedCatalogIds.value = new Set()
+  savedFolderPaths.value = new Set()
+  pickedByButton = false
+  savedBookIds.clear()
 }
 function uncheckAll() {
   checkedBookIds.value = new Set()
   uncheckedFilePaths.value = new Set(allFilePaths.value)
   uncheckedFolderIds.value = new Set(filterRoots.value.flatMap(computerFolderIds))
   uncheckedCatalogIds.value = new Set(filterRoots.value.flatMap(catalogFolderIds))
+  savedFolderPaths.value = new Set()
+  savedBookIds.clear()
 }
 // From the roots' own boxes (the panel's rules), so unopened folders count too: with nothing opened
 // yet the books and files alone would be none, and the box never read "all".
@@ -333,6 +350,7 @@ const selectAllState = computed(() => {
 })
 
 function toggleBook(id: number) {
+  savedBookIds.delete(id)
   const next = new Set(checkedBookIds.value)
   if (!next.delete(id)) next.add(id)
   checkedBookIds.value = next
@@ -343,10 +361,12 @@ function toggleFile(path: string) {
   uncheckedFilePaths.value = next
 }
 function onToggleCategory(node: CategoryNode, on: boolean) {
+  const nodePath = pathOf(node)
+  if (nodePath) savedFolderPaths.value = new Set([...savedFolderPaths.value].filter((p) => !isSameOrUnder(p, nodePath)))
   const books = new Set(checkedBookIds.value)
   const files = new Set(uncheckedFilePaths.value)
   const folders = new Set(uncheckedFolderIds.value)
-  for (const id of subtreeBookIds(node)) on ? books.add(id) : books.delete(id)
+  for (const id of subtreeBookIds(node)) { savedBookIds.delete(id); on ? books.add(id) : books.delete(id) }
   for (const path of loadedFilePaths(node)) on ? files.delete(path) : files.add(path)
   for (const id of computerFolderIds(node)) on ? folders.delete(id) : folders.add(id)
   const categories = new Set(uncheckedCatalogIds.value)
@@ -361,6 +381,7 @@ function onToggleCategory(node: CategoryNode, on: boolean) {
 // unchecked folder everything arrives unchecked, subfolders included.
 async function onExpandNode(node: CategoryNode) {
   await ensureLoaded(node)
+  resolveSavedFolders(node.children)
   if (uncheckedCatalogIds.value.has(node.id))
     uncheckedCatalogIds.value = new Set([...uncheckedCatalogIds.value, ...node.children.map((c) => c.id)])
   if (!uncheckedFolderIds.value.has(node.id)) return
@@ -368,14 +389,89 @@ async function onExpandNode(node: CategoryNode) {
   uncheckedFolderIds.value = new Set([...uncheckedFolderIds.value, ...node.children.flatMap(computerFolderIds)])
 }
 function onCollapseNode(node: CategoryNode) {
+  // Unchecked subfolders leave the tree: held by path, as saved ones, until they show again.
+  const held = new Set(savedFolderPaths.value)
+  const walk = (n: CategoryNode) => { const p = pathOf(n); if (p && uncheckedFolderIds.value.has(n.id)) held.add(p); n.children.forEach(walk) }
+  node.children.forEach(walk)
+  if (held.size !== savedFolderPaths.value.size) savedFolderPaths.value = held
   unload(node)
 }
+
+// ── The filter is remembered: per tab (view state) and for new searches (the last one used) ──
+// Stable keys only: files and computer folders by path, catalog folders and books by id. A saved folder
+// not opened yet is held by path (savedFolderPaths) until it shows in the tree.
+type SavedFilter = { files: string[]; folders: string[]; catalog: number[]; books: number[] }
+const LAST_FILTER_KEY = 'userSpace.searchFilter'
+const savedFolderPaths = ref(new Set<string>())
+/** Saved unchecked books: those not loaded yet arrive unchecked. */
+const savedBookIds = new Set<number>()
+let filterReady = false
+/** The folder button picked the scope: this search's own, never saved as the filter. */
+let pickedByButton = false
+
+function resolveSavedFolders(nodes: CategoryNode[]) {
+  if (!savedFolderPaths.value.size) return
+  const ids = new Set(uncheckedFolderIds.value)
+  const left = new Set(savedFolderPaths.value)
+  const walk = (n: CategoryNode) => {
+    const p = pathOf(n)
+    if (p && left.delete(p)) for (const id of computerFolderIds(n)) ids.add(id)
+    n.children.forEach(walk)
+  }
+  nodes.forEach(walk)
+  if (left.size === savedFolderPaths.value.size) return
+  uncheckedFolderIds.value = ids
+  savedFolderPaths.value = left
+}
+function currentFilter(): SavedFilter {
+  const folders = new Set(savedFolderPaths.value)
+  const walk = (n: CategoryNode) => {
+    const p = pathOf(n)
+    if (p && uncheckedFolderIds.value.has(n.id)) folders.add(p)
+    n.children.forEach(walk)
+  }
+  filterRoots.value.forEach(walk)
+  const checked = checkedBookIds.value
+  return {
+    files: [...uncheckedFilePaths.value],
+    folders: [...folders],
+    catalog: [...uncheckedCatalogIds.value],
+    books: [...new Set([...savedBookIds, ...allBookIds.value.filter((id) => !checked.has(id))])],
+  }
+}
+function applyFilter(f: SavedFilter) {
+  uncheckedFilePaths.value = new Set(f.files)
+  uncheckedCatalogIds.value = new Set(f.catalog)
+  const off = new Set(f.books)
+  f.books.forEach((id) => savedBookIds.add(id))
+  checkedBookIds.value = new Set([...checkedBookIds.value].filter((id) => !off.has(id)))
+  savedFolderPaths.value = new Set(f.folders)
+  resolveSavedFolders(filterRoots.value)
+}
+async function restoreFilter() {
+  const own = (await tabStore.getTabViewState(stateId))?.userSpaceSearchFilter
+  const saved = own ?? lsGet<SavedFilter>(LAST_FILTER_KEY)
+  if (saved) applyFilter(saved)
+  filterReady = true
+}
+// A folder picked with the folder button is this search's own choice: not saved as the filter.
+let saving = Promise.resolve()
+watchDebounced([uncheckedFilePaths, uncheckedFolderIds, uncheckedCatalogIds, checkedBookIds, savedFolderPaths], () => {
+  if (!filterReady || pickedByButton) return
+  const f = currentFilter()
+  lsSet(LAST_FILTER_KEY, f)
+  // chained: two saves never land out of order
+  saving = saving.then(async () => {
+    const existing = (await tabStore.getTabViewState(stateId)) ?? {}
+    await tabStore.setTabViewState(stateId, { ...existing, userSpaceSearchFilter: f })
+  }).catch((e) => logError('user-space search: save filter', e))
+}, { debounce: 300 })
 
 // Books of roots added or removed, and of catalog folders loaded, follow: new ones arrive
 // checked unless their folder was unchecked.
 watch(allBookIds, (ids, before) => {
   const prev = new Set(before ?? [])
-  const added = ids.filter((id) => !prev.has(id) && !uncheckedCatalogIds.value.has(bookCategoryById.value.get(id) ?? NaN))
+  const added = ids.filter((id) => !prev.has(id) && !savedBookIds.has(id) && !uncheckedCatalogIds.value.has(bookCategoryById.value.get(id) ?? NaN))
   const kept = new Set(ids)
   checkedBookIds.value = new Set([...[...checkedBookIds.value].filter((id) => kept.has(id)), ...added])
 })
@@ -615,8 +711,8 @@ function forgetScroll() {
 async function saveScroll(pos: { scrollIndex: number; scrollOffset: number }) {
   // synchronous mirror first: it lands even when this runs during teardown and the async write below never commits
   lsSet(scrollMirrorKey, { i: pos.scrollIndex, o: pos.scrollOffset })
-  const existing = (await tabStore.getTabViewState(tabId)) ?? {}
-  tabStore.setTabViewState(tabId, { ...existing, searchScrollIndex: pos.scrollIndex, searchScrollOffset: pos.scrollOffset })
+  const existing = (await tabStore.getTabViewState(stateId)) ?? {}
+  tabStore.setTabViewState(stateId, { ...existing, searchScrollIndex: pos.scrollIndex, searchScrollOffset: pos.scrollOffset })
 }
 
 // A fresh navigation to this page (not Back/Forward, not a tab switch) starts blank.
@@ -626,7 +722,7 @@ restoring.value = !startFresh && !tabStore.tabs.find((t) => t.id === tabId)?.use
 if (restoring.value) searchQuery.value = lsGet<string>(queryMirrorKey) ?? ''
 // Text typed but not searched before a tab switch comes back too (issue #416); a fresh navigation starts blank.
 // Always registered: its unmount save also replaces a draft left from before a fresh navigation.
-const savedDraft = useTabText('folder-search', searchQuery, { restore: false, tabId })
+const savedDraft = useTabText('folder-search', searchQuery, { restore: false, tabId, persist: true })
 const typedDraft = startFresh ? undefined : savedDraft
 if (typedDraft) searchQuery.value = typedDraft
 
@@ -640,7 +736,7 @@ async function restoreResults() {
 
 async function restoreSavedResults() {
   if (startFresh || tabStore.tabs.find((t) => t.id === tabId)?.userSpaceSearchBlank) return
-  const saved = await tabStore.getTabViewState(tabId)
+  const saved = await tabStore.getTabViewState(stateId)
   const mirror = lsGet<{ i: number; o: number }>(scrollMirrorKey)
   if (saved?.searchSortOrder === 'relevance') {
     sortFromSavedState = true
@@ -668,6 +764,7 @@ onMounted(async () => {
   try {
     await load()
     checkAll()
+    await restoreFilter()
   } catch (error) {
     restoring.value = false   // the options card must show even when the load failed
     throw error

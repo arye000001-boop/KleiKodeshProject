@@ -39,7 +39,12 @@ const props = defineProps<{
   /** The words a query language matched in the notes (marked instead of the typed query); null = a substring search. */
   searchWords?: readonly string[] | null
 }>()
-const emit = defineEmits<{ goToReference: [note: FastDocViewIndexedNote]; close: [] }>()
+const emit = defineEmits<{
+  goToReference: [note: FastDocViewIndexedNote]
+  /** A note's text clicked (editing mode types there). */
+  clickText: [note: FastDocViewIndexedNote, event: MouseEvent]
+  close: []
+}>()
 
 const scroller = ref<InstanceType<typeof WindowedScroller> | null>(null)
 const pane = ref<HTMLElement | null>(null)
@@ -106,7 +111,10 @@ function bodyHtml(note: FastDocViewIndexedNote, title: string): string {
   return props.withPictureSources ? props.withPictureSources(html) : html
 }
 function onBodyActivate(event: Event, note: FastDocViewIndexedNote) {
-  if (!(event.target as HTMLElement | null)?.closest?.('.note-mark')) return
+  if (!(event.target as HTMLElement | null)?.closest?.('.note-mark')) {
+    if (event.type === 'click') emit('clickText', note, event as MouseEvent)
+    return
+  }
   event.preventDefault()
   emit('goToReference', note)
 }
@@ -199,6 +207,19 @@ export function fastDocViewNoteKey(kind: string, number: number, label: string):
 /* the WindowedScroller's viewport (its attributes fall through to it) */
 .notes-scroller {
   padding-block-start: 6px;
+}
+/* the scroller's outer box places its bar: on the app's side (left in RTL); rows in the notes' direction */
+.notes-body > :deep(.windowed-scroller) {
+  direction: rtl;
+}
+:global(html[dir='ltr']) .notes-body > :deep(.windowed-scroller) {
+  direction: ltr;
+}
+.fast-doc-view-notes-pane[dir='rtl'] .notes-scroller > :deep(.windowed-scroller-content) {
+  direction: rtl;
+}
+.fast-doc-view-notes-pane[dir='ltr'] .notes-scroller > :deep(.windowed-scroller-content) {
+  direction: ltr;
 }
 /* The document column above, exactly: its page text width (columnStyle sets
    --fast-doc-view-column-max-width per note, from its reference's section) and the page's gutter. */

@@ -53,18 +53,34 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
     if (cache.markStaleWhere((note) => note.provisional === true) > 0) refetchVersion.value++
   }
 
-  let loadedFor: string | null = null
+  /** The document the list is of, and the one it was last asked for. */
+  const loadedFor = shallowRef<string | null>(null)
+  let requestedFor: string | null = null
+  /** The list is of before an edit or a save: it stays shown until the whole new one is there. */
+  const isListStale = ref(false)
+  let listRequest = 0
   let refreshTimer: ReturnType<typeof setTimeout> | null = null
   let refreshing: Promise<void> | null = null
   /** Reference lookups waiting for their block's notes (whenBlockNotesKnown): released when the page closes. */
   const pendingWaits = new Set<() => void>()
 
   async function refreshNoteBlocks(documentId: string) {
+    const request = ++listRequest
+    const isWhole = isListStale.value || loadedFor.value !== documentId
+    const isCurrent = () => request === listRequest && options.summary.value?.documentId === documentId
     try {
       // only the notes not known yet (the list grows at its end while the index builds)
-      const known = noteBlocks.value
+      const known = isWhole ? new Int32Array(0) : noteBlocks.value
       const added = await api.noteBlocks(documentId, known.length)
-      if (options.summary.value?.documentId !== documentId || noteBlocks.value !== known || added.length === 0) return
+      if (!isCurrent()) return
+      if (isWhole) {
+        // the notes cached under the old indexes stay drawn until they are fetched again
+        isListStale.value = false
+        loadedFor.value = documentId
+        unplacedNotes.clear()
+        cache.markStaleWhere(() => true)
+        contentVersion.value++
+      } else if (added.length === 0) return
       const blocks = new Int32Array(known.length + added.length)
       blocks.set(known)
       blocks.set(added, known.length)
@@ -76,6 +92,10 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
       if (placed.length && cache.markStale(placed) > 0) refetchVersion.value++
     } catch (caught) {
       // The notes pane is a convenience: the text reads without it. A changed file reopens (the new summary reloads the list).
+      if (isWhole && isCurrent()) {
+        clearList()
+        loadedFor.value = documentId
+      }
       void options.reopenIfSourceChanged?.(caught, documentId)
     }
   }
@@ -115,10 +135,14 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
         return
       }
       const [documentId, total, isComplete] = state
-      if (documentId !== loadedFor) {
-        reset()
-        loadedFor = documentId
-        contentVersion.value++
+      if (documentId !== requestedFor) {
+        if (total > 0 && noteCount.value > 0) isListStale.value = true
+        else {
+          reset()
+          loadedFor.value = documentId
+          contentVersion.value++
+        }
+        requestedFor = documentId
         if (total > 0) startRefresh(documentId)
         return
       }
@@ -144,23 +168,37 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
 
   /**
    * The notes were edited (a note made, deleted, renumbered or its text changed: the editing copy's note version moved):
-   * the note -> block list (index data, an Int32 per note) is read again and the note HTML cache dropped; rows fetch on.
+   * the note -> block list (index data, an Int32 per note) is read again, then the rows; what is drawn stays until then.
    */
   function reload() {
     const documentId = options.summary.value?.documentId
     if (!documentId) return
     notesGeneration++
     for (const span of [...inFlight]) inFlight.delete(span)
-    reset()
-    loadedFor = documentId
-    contentVersion.value++
+    if (refreshTimer) clearTimeout(refreshTimer)
+    refreshTimer = null
+    isListStale.value = true
+    requestedFor = documentId
     startRefresh(documentId)
+  }
+
+  /** A note's text was edited, the list the same: the cached notes stay shown and are fetched again when asked. */
+  function refetchTexts() {
+    notesGeneration++
+    for (const span of [...inFlight]) inFlight.delete(span)
+    if (cache.markStaleWhere(() => true) > 0) refetchVersion.value++
   }
 
   function reset() {
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = null
-    loadedFor = null
+    loadedFor.value = null
+    requestedFor = null
+    listRequest++
+    clearList()
+  }
+  function clearList() {
+    isListStale.value = false
     noteBlocks.value = new Int32Array(0)
     noteCount.value = 0
     cache.clear()
@@ -178,6 +216,7 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
       // the previous piece came back short (clamped to the notes known so far): nothing more to ask
       const request = previous.then((before) => (before && before.length === 0 && start > first) ? [] : fetchRequest(documentId, start, count, focus))
       previous = request.then((notes) => (notes.length < count ? [] : notes))
+      previous.catch(() => {})      // (the request itself tells of its failure, below)
       const span: InFlightNotes = { start, end: start + count, documentId, notes: request }
       inFlight.add(span)
       void request.then(() => inFlight.delete(span), () => inFlight.delete(span))
@@ -266,6 +305,7 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
     const isSettled = () => {
       const summary = options.summary.value
       if (summary?.documentId !== documentId) return true
+      if (isListStale.value || (documentId && loadedFor.value !== documentId)) return false      // the list is still the one before
       if (summary?.isIndexComplete && !isRefreshing.value && refreshTimer == null) return true
       for (const [block, count] of noteCounts) {
         const [first, end] = notesOfBlock(block)
@@ -280,9 +320,14 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
         pendingWaits.add(done)
       })
     }
+    // a save gave the blocks a new document id meanwhile: the list waited for is gone, the new one is asked
+    const isReplaced = () => !!options.summary.value && options.summary.value.documentId !== documentId
+    if (isReplaced()) return notesOfBlocks(firstBlock, endBlock, noteCounts)
     const first = firstNoteAtOrAfter(firstBlock)
     const end = firstNoteAtOrAfter(endBlock)
-    for (const note of await readNotes(first, end - first)) {
+    const notes = await readNotes(first, end - first)
+    if (isReplaced()) return notesOfBlocks(firstBlock, endBlock, noteCounts)
+    for (const note of notes) {
       // the list as known now (a note cached before the list reached it carries no block of its own)
       const block = noteBlocks.value[note.index] ?? note.blockIndex
       let list = grouped.get(block)
@@ -301,7 +346,7 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
     const documentId = options.summary.value?.documentId
     const isSettled = () => {
       const summary = options.summary.value
-      if (noteCount.value > index || summary?.documentId !== documentId) return true
+      if ((noteCount.value > index && !isListStale.value) || summary?.documentId !== documentId) return true
       return !!summary?.isIndexComplete && !isRefreshing.value && refreshTimer == null
     }
     if (isSettled()) return Promise.resolve()
@@ -326,7 +371,7 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
     const isSettled = () => {
       const summary = options.summary.value
       const blocks = noteBlocks.value
-      if (summary?.documentId !== documentId || (blocks.length > 0 && blocks[blocks.length - 1]! > blockIndex)) return true
+      if (summary?.documentId !== documentId || (!isListStale.value && blocks.length > 0 && blocks[blocks.length - 1]! > blockIndex)) return true
       return !!summary?.isIndexComplete && !isRefreshing.value && refreshTimer == null
     }
     if (isSettled()) return Promise.resolve()
@@ -403,6 +448,9 @@ export function useFastDocViewNotes(options: FastDocViewNotesOptions) {
 
   return {
     reload,
+    refetchTexts,
+    /** The note list is being read again. */
+    isRefreshing,
     noteCount,
     contentVersion,
     refetchVersion,

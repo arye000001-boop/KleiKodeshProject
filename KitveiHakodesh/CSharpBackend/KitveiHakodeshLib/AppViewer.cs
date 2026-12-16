@@ -50,7 +50,10 @@ namespace KitveiHakodeshLib
         {
             // The local HTML page origins' pool is kept per browser profile (HtmlPageHostPool.ForApp).
             HtmlPagesProfile = webCacheFolder;
-            return Path.Combine(HostTestMode.ProfileDir ?? Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "KitveiHakodesh"), webCacheFolder);
+            // The app root, not this exe's folder: the Word add-in runs from Office's folder or a shadow copy, and the
+            // desktop app and the Word pane share one profile (same folder, same options - GetSharedEnv - or WebView2
+            // refuses the second one). A portable copy's root is its own folder (AppRootFolder).
+            return Path.Combine(HostTestMode.ProfileDir ?? Path.Combine(KitveiHakodesh.Core.Common.AppRootFolder.Path, "KitveiHakodesh"), webCacheFolder);
         }
 
         /// <summary>The browser profile's name (the WebView2 user data folder's), for the page origins' pool.</summary>
@@ -198,6 +201,8 @@ namespace KitveiHakodeshLib
         private HostLink _pendingOpenBook;
         // A daily-learning link (standalone calendar) waiting for 'appReady'; only the last is kept.
         private DailyLearningLink _pendingDailyLearning;
+        // A taskbar jump list item (a home page history entry) waiting for 'appReady'; only the last is kept.
+        private RecentLocationLink _pendingRecentLocation;
         // A "--calendar" launch (the installer's calendar shortcut) waiting for 'appReady'.
         private bool _pendingCalendarWindow;
         // True once Vue has sent 'appReady' — prevents re-queueing after first mount.
@@ -220,8 +225,8 @@ namespace KitveiHakodeshLib
         public bool IsVstoHost { get; set; } = false;
 
         /// <summary>
-        /// Which desktop-app window this viewer fills: "" for the first window (and every other
-        /// host), else a short id. The page keeps each window's tabs under its own storage keys
+        /// Which desktop-app window this viewer fills: "" for the first window, "word" for the Word
+        /// panes (they share the app's browser profile), else a short id. The page keeps each window's tabs under its own storage keys
         /// (window.__webviewWindowId, vue-frontend/src/stores/windowScope.ts). Set before the
         /// WebView2 finishes initialising, like <see cref="IsVstoHost"/>.
         /// </summary>
@@ -542,15 +547,9 @@ namespace KitveiHakodeshLib
             else if (_unsavedCheckRunning) return;
             _hostCloseFlushDone = true;
             if (discardWindowData != null && await discardWindowData())
-            {
-                // No snapshot either: the startup snapshot shows the window that comes back.
                 await DiscardWindowDataAsync();
-            }
             else
-            {
-                if (form.WindowState != FormWindowState.Minimized) await SaveSnapshotAsync();
                 await FlushPersistenceAsync();
-            }
             try
             {
                 // Closed by the user again while we waited: nothing left to do.
@@ -605,6 +604,25 @@ namespace KitveiHakodeshLib
                 _bridge.PushEvent(new { @event = "openCalendarAppWindow" });
         }
 
+        /// <summary>
+        /// Opens one home page history entry (a taskbar jump list item, see <see cref="TaskbarJumpList"/>);
+        /// the page opens it as a click on its home card does. Queued until 'appReady' like
+        /// <see cref="OpenBookFromHost"/>.
+        /// </summary>
+        public void OpenRecentLocationFromHost(RecentLocationLink link)
+        {
+            if (link == null) return;
+            if (!_appReady)
+                _pendingRecentLocation = link;
+            else
+                PushOpenRecentLocation(link);
+        }
+
+        private void PushOpenRecentLocation(RecentLocationLink link)
+        {
+            _bridge.PushEvent(new { @event = "hostOpenRecentLocation", id = link.LocationId });
+        }
+
         private void PushOpenDailyLearning(DailyLearningLink link)
         {
             _bridge.PushEvent(new { @event = "hostOpenDailyLearning", cycle = link.Cycle, date = link.Date });
@@ -643,15 +661,10 @@ namespace KitveiHakodeshLib
         // Stored as a readonly field so it is captured before InitAsync runs.
         private readonly string _webCacheFolder;
 
-        /// <param name="snapshotSplash">
-        /// Show the page as it looked when the window last closed instead of the logo
-        /// splash (see AppViewerSplash). Off for the VSTO pane.
-        /// </param>
         /// <param name="inWord">The Word add-in's side pane (sets <see cref="IsVstoHost"/>).</param>
-        public AppViewer(string webCacheFolder = "webcache", bool snapshotSplash = false, bool inWord = false)
+        public AppViewer(string webCacheFolder = "webcache", bool inWord = false)
         {
             _webCacheFolder = webCacheFolder;
-            _snapshotSplash = snapshotSplash;
             IsVstoHost = inWord;
             RightToLeft = RightToLeft.No;
             AutoScaleMode = AutoScaleMode.None;
@@ -850,8 +863,8 @@ namespace KitveiHakodeshLib
         /// </summary>
         private static string BuildErrorMessage(Exception ex)
         {
-            // 0x8007139F (ERROR_INVALID_STATE): another Word with a different elevation
-            // (admin vs. normal) already holds the shared WebView2 data folder.
+            // 0x8007139F (ERROR_INVALID_STATE): another host (Word or the desktop app) already holds the
+            // shared WebView2 data folder with different options - elevation or DPI awareness.
             if (IsElevationClash(ex))
                 return HostText.OtherWordDifferentElevation;
 

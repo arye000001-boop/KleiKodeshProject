@@ -6,25 +6,63 @@
  * edit, saves it, asks when Word changed it, brings a lost copy back, and is let go when this closes; the page attaches
  * to the same copy once the notebook opened it and follows its saves and changes.
  *
- * A notebook not made yet shows an empty line to type in: the first key makes the file (the edits typed meanwhile go
- * in order), then the page shows it with the caret where the typing ended.
+ * A notebook not made yet shows an empty page (the Pages view's, which the editor opens in) to type in: the first key makes the file (the edits typed meanwhile go
+ * in order), then the page shows it with the caret where the typing ended. The editor's ribbon shows over it at once
+ * (useNotebookDraftRibbon): a press makes the notebook as the first key does and runs on the editor once it is up.
  */
-import { nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useEventListener } from '@vueuse/core'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { showToast } from '@/composables/useToast'
 import { t } from '@/i18n'
 import FastDocViewPage from '@/features/fast-doc-view/FastDocViewPage.vue'
+import FastDocViewRibbon from '@/features/fast-doc-view/ribbon/FastDocViewRibbon.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
+import { usePaneNavigation } from '@/composables/usePaneNavigation'
+import { rememberEditing } from '@/features/fast-doc-view/fastDocViewFileEditing'
+import { provideFileSaving } from '@/features/fast-doc-view/fastDocViewFileSaving'
+import { pickDocxSavePath } from '@/webview-host/bridge'
+import { useTabStore } from '@/stores/tabStore'
+import { provideNotebookDelete, provideRibbonTab } from '@/features/fast-doc-view/ribbon/fastDocViewRibbon'
+import type { FastDocViewRibbonContext } from '@/features/fast-doc-view/ribbon/fastDocViewRibbon'
+import { useHostElementSize } from '@/composables/useHostResizeObserver'
+import { useSettingsStore } from '@/stores/settingsStore'
+import { useShortcutsStore } from '@/shortcuts/shortcutsStore'
+import { useNotebookDraftRibbon, type NotebookDraftLooks, type NotebookRibbonCommand } from './useNotebookDraftRibbon'
 import type { FastDocViewEditingSession, FastDocViewEditorHooks } from '@/features/fast-doc-view/fastDocViewEditing'
-import { useNotebookDocument, type NotebookLocation } from './useNotebookDocument'
+import { NotebookNotDeleted, saveHeldFiles, useNotebookDocument, type NotebookLocation } from './useNotebookDocument'
+import type { FastDocViewRunFormat } from '@/webview-host/notebooksApi'
 import { useNotebookNotices } from './useNotebookNotices'
 
-const props = defineProps<{ location: NotebookLocation }>()
+const props = defineProps<{ location: NotebookLocation; /** The tab of a file of the user's own: Save As moves it to the new file. */ tabId?: string }>()
+const emit = defineEmits<{ /** The notebook was deleted (here or in another window): nothing left to show. */ deleted: []; /** The user's own file cannot be edited. */ openFailed: [] }>()
 
 const hostWindow = useHostWindow()
 // windowed: the page reads the blocks it shows from the shared copy; the notebook never reads them all
-const notebook = useNotebookDocument({ drawsBlocks: false })
-const { reportSaveFailed, messageOf } = useNotebookNotices(notebook)
+const notebook = useNotebookDocument()
+/** A file of the user's own opened with edits an earlier session did not save (a crash): restored or dropped, as the PDF page asks. */
+const askingRecovered = ref(false)
+/** Edits an earlier session did not save, kept as this separate file: the file itself was changed in another program since. */
+const rescuedPath = ref<string | null>(null)
+function rescuedTold() {
+  rescuedPath.value = null
+  notebook.rescuedTold()
+}
+function openRescued() {
+  const localFilePath = rescuedPath.value!
+  rescuedTold()
+  const localFileName = localFilePath.replace(/^.*[\\/]/, '')
+  useTabStore().openTab({ route: '/fast-doc-view', title: localFileName.replace(/\.docx$/i, ''), localFileName, localFilePath })
+}
+const { reportSaveFailed, messageOf } = useNotebookNotices(notebook, () => !!props.location.filePath, () => { askingRecovered.value = true }, (path) => { rescuedPath.value = path })
+function keepRecovered() {
+  askingRecovered.value = false
+  notebook.keepRecovered()
+}
+function dropRecovered() {
+  askingRecovered.value = false
+  notebook.revertToFile().catch(reportSaveFailed)
+}
 
 /** The page's session, once the notebook's file is open (null: not opened yet, or no file until the first edit). */
 const session = shallowRef<FastDocViewEditingSession | null>(null)
@@ -32,9 +70,29 @@ const session = shallowRef<FastDocViewEditingSession | null>(null)
 // ---- A notebook not made yet: typed as plain lines at their end, each input one edit in order; the first makes the file ----
 
 const draft = ref<string[]>([''])
+/** The draft's lines as drawn: runs of one look each (B/I/U pressed on the ribbon or by their keys, as Word's caret formatting). */
+interface DraftRun { text: string; looks: NotebookDraftLooks }
+const draftRuns = ref<DraftRun[][]>([[]])
+const draftLooks = ref<NotebookDraftLooks>({ bold: false, italic: false, underline: false })
+/** Formatted text was typed: every later text says its look outright (plain text typed after bold would take the bold run's). */
+let draftFormatted = false
 /** Bumped after an IME composed in the draft: its lines are drawn anew (the IME changed the DOM Vue draws). */
 const draftKey = ref(0)
 const draftElement = ref<HTMLElement | null>(null)
+/**
+ * The draft's page as the Pages view will draw it: the template's A4 (NotebookTemplate.cs), zoomed as its 'auto' fit does
+ * (pagedView.ts fitZoom: the page and a 16 px gap at each side, never over 100 %).
+ */
+const DRAFT_PAGE_WIDTH = 11906 / 15, DRAFT_PAGE_GAP = 16
+const draftPages = ref<HTMLElement | null>(null)
+const { width: draftRoom } = useHostElementSize(draftPages)
+const draftZoom = computed(() => draftRoom.value > 0 ? Math.max(0.1, Math.min(1, draftRoom.value / (DRAFT_PAGE_WIDTH + 2 * DRAFT_PAGE_GAP))) : 1)
+const settings = useSettingsStore()
+/** A press beside the page or under it: the caret at the draft's end, as a press on the page. */
+function focusDraft() {
+  draftElement.value?.focus({ preventScroll: true })
+  caretToDraftEnd()
+}
 const rootElement = ref<HTMLElement | null>(null)
 let draftEdits: Promise<unknown> = Promise.resolve()
 let pendingDraftEdits = 0
@@ -50,24 +108,63 @@ const HIGH_SURROGATE_START = /^[\uD800-\uDBFF]/
 let stopHandOverKeys: (() => void) | null = null
 let draftComposing = false
 
+// ---- The ribbon over the draft: its presses make the notebook, then run on the editor's ribbon once it is up ----
+
+const draftRibbon = useNotebookDraftRibbon(pressRibbon, draftLooks)
+const pressedMeanwhile: NotebookRibbonCommand[] = []
+/** The page's ribbon actions (set by the page) and whether its editor took the notebook over: presses run then. */
+let pageRibbon: FastDocViewRibbonContext | null = null
+let handedOver = false
+
+function pressRibbon(command: NotebookRibbonCommand) {
+  if (pageRibbon && handedOver) {
+    runPressed([command])
+    return
+  }
+  pressedMeanwhile.push(command)
+  if (session.value || pendingDraftEdits > 0) return          // being made / handed over: run when the editor is up
+  // nothing typed yet: the notebook made as the first key makes it ("start": the file made and opened, no edit and no
+  // undo step), then handed over the same way
+  if (!notebook.summary.value || !notebook.filePath()) sendDraftEdit({ action: 'start' })
+  else showMadeNotebook()
+}
+function runPressed(commands: NotebookRibbonCommand[]) {
+  if (!pageRibbon) {
+    if (commands.length) console.warn(`[notebooks] ${commands.length} ribbon press(es) dropped: the page has no ribbon actions`)
+    return
+  }
+  for (const command of commands) {
+    try { command(pageRibbon) } catch (error) { console.error('[notebooks] a ribbon press made before the editor was up failed', error) }
+  }
+}
+
 /** The page's editor, once it is up: its typing not sent goes to the notebook before it closes or saves on leaving. */
 let editorHooks: FastDocViewEditorHooks | null = null
 
-function sessionFor(filePath: string, startCaret?: { block: number; offset: number }): FastDocViewEditingSession {
+function sessionFor(filePath: string, startCaret?: { block: number; offset: number }, startFormat?: FastDocViewRunFormat): FastDocViewEditingSession {
   return {
     filePath,
     startCaret,
+    startFormat,
     edit: (action, drawn, madeBy) => notebook.edit(action, drawn, madeBy),
-    drawLocally: (first, removed, texts) => notebook.drawLocally(first, removed, [], texts),
-    paragraphText: (block) => notebook.paragraphText(block),
+    drawLocally: (first, removed, texts) => notebook.drawLocally(first, removed, texts),
+    paragraphText: (block, keepsCodes) => notebook.paragraphText(block, keepsCodes),
     knownText: (block) => notebook.knownText(block),
     save: () => notebook.save().catch(reportSaveFailed),
+    noteTyped: (composing) => notebook.noteTyped(composing),
+    isLocked: () => savingAs.value,
     reloadAll: () => notebook.reloadAll(),
     recoverCopy: (documentId) => notebook.recover(documentId),
     selectionText: (block, offset, endBlock, endOffset) => notebook.selectionText(block, offset, endBlock, endOffset),
+    selectionHtml: (block, offset, endBlock, endOffset) => notebook.selectionHtml(block, offset, endBlock, endOffset),
     noteText: (block, ordinal) => notebook.noteText(block, ordinal),
+    noteProperties: () => notebook.noteProperties(),
+    paragraphLooks: (block, offset, noteOrdinal) => notebook.paragraphLooks(block, offset, noteOrdinal),
+    quickStyles: () => notebook.quickStyles(),
     settled: () => notebook.settled(),
     find: (options, fromBlock, maxBlocks) => notebook.find(options, fromBlock, maxBlocks),
+    findPlaces: (options, blocks) => notebook.findPlaces(options, blocks),
+    findTexts: (fromBlock, maxBlocks, containing) => notebook.findTexts(fromBlock, maxBlocks, containing),
     attachEditor: (editor) => {
       editorHooks = editor
       notebook.attachDrawer(editor)
@@ -77,6 +174,14 @@ function sessionFor(filePath: string, startCaret?: { block: number; offset: numb
       const typed = typedMeanwhile.splice(0)
       console.debug(`[notebooks] the editor took ${typed.length} key(s) typed while the notebook was made`)
       return typed
+    },
+    ribbonReady: (ribbon) => { pageRibbon = ribbon },
+    handedOver: (caretPlaced) => {
+      handedOver = true
+      const pressed = pressedMeanwhile.splice(0)
+      // no caret to act at: the presses are dropped (never run at an unknown place)
+      if (caretPlaced) runPressed(pressed)
+      else if (pressed.length) console.warn(`[notebooks] ${pressed.length} ribbon press(es) dropped: the editor placed no caret`)
     },
   }
 }
@@ -90,13 +195,19 @@ function flushEditor(): Promise<void> {
   return pendingFlush
 }
 
-watch(() => [props.location.folder, props.location.title, props.location.categoryPath.join('/')], async () => {
+watch(() => [props.location.folder, props.location.title, props.location.categoryPath.join('/'), props.location.filePath], async () => {
   const flushed = flushEditor()
   editorHooks = null
   session.value = null
   draft.value = ['']
+  draftRuns.value = [[]]
+  draftLooks.value = { bold: false, italic: false, underline: false }
+  draftFormatted = false
   endHandOver()
   typedMeanwhile.length = 0
+  pressedMeanwhile.length = 0
+  pageRibbon = null
+  handedOver = false
   const where = props.location
   // the last notebook's keys queued before it is let go (a select-all cut reads its range first)
   await flushed.catch((error) => console.error('[notebooks] the last notebook\'s typing was not saved', error))
@@ -105,7 +216,8 @@ watch(() => [props.location.folder, props.location.title, props.location.categor
     await notebook.load(where)
   } catch (error) {
     console.error('[notebooks] open failed', error)
-    showToast(t('notebooks.openFailed', { message: messageOf(error) }), { variant: 'error' })
+    showToast(t(where.filePath ? 'notebooks.openFileFailed' : 'notebooks.openFailed', { message: messageOf(error) }), { variant: 'error' })
+    if (where.filePath && where === props.location) emit('openFailed')     // shown for reading
     return
   }
   if (where !== props.location) return
@@ -120,7 +232,9 @@ function caretToDraftEnd() {
   if (!element || !selection || hostWindow.document.activeElement !== element) return
   const range = selection.rangeCount ? selection.getRangeAt(0) : null
   const last = element.lastElementChild ?? element
-  if (range?.collapsed && last.contains(range.endContainer) && range.endOffset === (range.endContainer.textContent ?? '').length) return
+  // the end of the last line's last run (the end of an earlier run of that line is not the draft's end)
+  const endNode = last.lastChild?.lastChild ?? last.lastChild ?? last
+  if (range?.collapsed && (range.endContainer === endNode || range.endContainer === endNode.parentNode) && range.endOffset === (range.endContainer === endNode ? (endNode.textContent ?? '').length : range.endContainer.childNodes.length)) return
   selection.selectAllChildren(last)
   selection.collapseToEnd()
 }
@@ -133,12 +247,33 @@ function typeIntoDraft(text: string) {
       const last = draft.value.length - 1
       sendDraftEdit({ action: 'split', block: last, offset: draft.value[last]!.length })
       draft.value.push('')
+      draftRuns.value.push([])
     }
     if (!line) return
     const last = draft.value.length - 1
-    sendDraftEdit({ action: 'text', block: last, offset: draft.value[last]!.length, length: 0, text: line })
+    const offset = draft.value[last]!.length
+    const looks = { ...draftLooks.value }
+    if (looks.bold || looks.italic || looks.underline) draftFormatted = true
+    // formatted: written with its look in the same edit (one undo step, as a plain key), never formatted afterwards
+    if (draftFormatted) sendDraftEdit({ action: 'text', block: last, offset, length: 0, text: line, ...looks })
+    else sendDraftEdit({ action: 'text', block: last, offset, length: 0, text: line })
     draft.value[last] += line
+    const runs = draftRuns.value[last]!
+    const end = runs.at(-1)
+    if (end && end.looks.bold === looks.bold && end.looks.italic === looks.italic && end.looks.underline === looks.underline) end.text += line
+    else runs.push({ text: line, looks })
   })
+}
+/** The draft's last `size` characters gone from its drawn runs. */
+function trimDraftRuns(line: number, size: number) {
+  const runs = draftRuns.value[line]!
+  while (size > 0 && runs.length) {
+    const end = runs.at(-1)!
+    const cut = Math.min(size, end.text.length)
+    end.text = end.text.slice(0, end.text.length - cut)
+    size -= cut
+    if (!end.text) runs.pop()
+  }
 }
 
 function onDraftInput(event: InputEvent) {
@@ -159,12 +294,24 @@ function onDraftInput(event: InputEvent) {
   else if (type === 'deleteContentBackward' && lines[last]!.length === 0 && last > 0) {
     sendDraftEdit({ action: 'join', block: last - 1 })
     lines.pop()
+    draftRuns.value.pop()
   } else if (type === 'deleteContentBackward' && lines[last]!.length > 0) {
     const size = LOW_SURROGATE.test(lines[last]!.at(-1)!) ? 2 : 1
     sendDraftEdit({ action: 'text', block: last, offset: lines[last]!.length - size, length: size, text: '' })
     lines[last] = lines[last]!.slice(0, -size)
+    trimDraftRuns(last, size)
   }
   nextTick(caretToDraftEnd).catch((error) => console.error('[Notebooks] placing the draft caret failed', error))
+}
+const shortcuts = useShortcutsStore()
+const DRAFT_FORMAT_KEYS = ['doc.format.bold', 'doc.format.italic', 'doc.format.underline'] as const
+/** Ctrl+B / I / U in the draft: the typing look, as the ribbon's buttons (the keys the editor takes for them). */
+function onDraftFormatKey(event: KeyboardEvent) {
+  const id = shortcuts.which(event, DRAFT_FORMAT_KEYS)
+  if (!id) return
+  event.preventDefault()
+  event.stopPropagation()
+  draftRibbon.formatting.toggle(id === 'doc.format.bold' ? 'bold' : id === 'doc.format.italic' ? 'italic' : 'underline')
 }
 function onDraftCompositionStart() {
   draftComposing = true
@@ -188,14 +335,24 @@ function sendDraftEdit(action: Parameters<typeof notebook.edit>[0]) {
   draftEdits = draftEdits.then(() => notebook.edit(action)).catch((error) => {
     console.error('[notebooks] typing in a new notebook failed', error)
     showToast(messageOf(error), { variant: 'error', duration: 6000 })
+    // the notebook was not made: the ribbon presses waiting for it go (never run long after, on a later key)
+    if (!notebook.summary.value) pressedMeanwhile.length = 0
   }).finally(() => {
     // every input is in the file (and no IME composing): the page shows it, the caret where the typing ended
     if (--pendingDraftEdits > 0 || draftComposing || session.value) return
-    const path = notebook.filePath()
-    if (!path || !notebook.summary.value) return
-    beginHandOver()
-    session.value = sessionFor(path, { block: draft.value.length - 1, offset: draft.value.at(-1)!.length })
+    showMadeNotebook()
   })
+}
+/** The notebook just made shown in the page, the caret where the draft's typing ended (the keys typed meanwhile kept). */
+function showMadeNotebook() {
+  const path = notebook.filePath()
+  if (!path || !notebook.summary.value || session.value) return
+  beginHandOver()
+  // the draft's looks go on in the editor as its caret format, said outright once any look was used (the run before the
+  // caret, or a new paragraph's mark, may look otherwise)
+  const looks = draftLooks.value
+  const pressed = draftFormatted || looks.bold || looks.italic || looks.underline
+  session.value = sessionFor(path, { block: draft.value.length - 1, offset: draft.value.at(-1)!.length }, pressed ? { ...looks } : undefined)
 }
 
 // Keys typed while the page comes up (the draft is gone, the editor not focused yet): kept for the editor to replay.
@@ -227,74 +384,231 @@ function endHandOver() {
   stopHandOverKeys = null
 }
 
+provideRibbonTab()
+
+// ---- A file of the user's own: File > Save / Save As, the AutoSave switch ----
+if (props.location.filePath) provideFileSaving({
+  unsaved: notebook.hasUnsavedEdits,
+  save: () => {
+    flushEditor().then(() => notebook.saveHeld())
+      .then((saved) => { if (saved) showToast(t('fastDocView.saveFile.saved')) })
+      .catch(reportSaveFailed)
+  },
+  saveAs: () => { saveFileAs().catch(reportSaveFailed) },
+  autoSave: computed(() => settings.fastDocViewAutoSave),
+  setAutoSave: (on) => {
+    settings.fastDocViewAutoSave = on
+    if (!on) return
+    showToast(t('fastDocView.saveFile.autoSaveOn'), { duration: 5000 })
+    saveHeldFiles()
+  },
+})
+/** The new file is being written: no input until the tab shows it (typed meanwhile, it would be in neither file). */
+const savingAs = ref(false)
+async function saveFileAs() {
+  const from = props.location.filePath!
+  const target = await pickDocxSavePath(from)
+  if (!target) return
+  if (target.toLowerCase() === from.toLowerCase()) {
+    await flushEditor()
+    if (await notebook.saveHeld()) showToast(t('fastDocView.saveFile.saved'))
+    return
+  }
+  savingAs.value = true
+  try {
+    await nextTick()
+    await flushEditor()
+    await notebook.saveAs(target)
+  } catch (error) {
+    savingAs.value = false
+    throw error
+  }
+  showToast(t('fastDocView.saveFile.saved'))
+  rememberEditing(target, true)
+  const localFileName = target.replace(/^.*[\\/]/, '')
+  const tabStore = useTabStore()
+  const tab = tabStore.tabs.find((one) => one.id === props.tabId)
+  // the tab goes on in the new file (this page is made again for it), unless it went elsewhere meanwhile
+  if (tab?.route === '/fast-doc-view' && tab.localFilePath === from) tabStore.updateTabWithoutHistory(tab.id, { localFilePath: target, editingFile: target, localFileName, title: localFileName.replace(/\.docx$/i, '') })
+}
+
+// ---- Delete Notebook (the ribbon's More tab): asked first, the Recycle Bin or for good ----
+const askingDelete = ref(false)
+let putCaretBack: (() => void) | undefined
+/** Answered with a key that may still be held: its repeats are not typed in the text. */
+let answerKeyHeld = false
+if (!props.location.filePath) provideNotebookDelete({        // a file of the user's own is no notebook: not deleted from here
+  available: computed(() => !!session.value),
+  ask: (caret) => { putCaretBack = caret; askingDelete.value = true },
+})
+// the caret stays in the text behind the dialog: nothing is typed there while it asks
+useEventListener(hostWindow, 'beforeinput', (event: InputEvent) => {
+  if (!askingDelete.value) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+}, { capture: true })
+useEventListener(hostWindow, 'keyup', () => { answerKeyHeld = false }, { capture: true })
+useEventListener(hostWindow, 'keydown', (event: KeyboardEvent) => {
+  if (!event.repeat) { answerKeyHeld = false; return }
+  if (!answerKeyHeld) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+}, { capture: true })
+async function endDeleteQuestion() {
+  askingDelete.value = false
+  answerKeyHeld = true
+  await nextTick() // the dialog gives the focus back first
+  putCaretBack?.()
+  putCaretBack = undefined
+}
+notebook.onDeleted(() => emit('deleted'))
+async function deleteNotebook(permanent: boolean) {
+  await endDeleteQuestion()
+  try {
+    await flushEditor()
+    await notebook.remove(permanent)
+  } catch (error) {
+    const reason = messageOf(error)
+    if (error instanceof NotebookNotDeleted && reason === 'cancelled') return
+    console.error('[notebooks] deleting the notebook failed', error)
+    const known = error instanceof NotebookNotDeleted && (reason === 'busy' || reason === 'noRecycleBin')
+    showToast(known ? t(`notebooks.delete.${reason}`) : t('notebooks.delete.failed', { message: reason }), { variant: 'error', duration: 6000 })
+  }
+}
+
 // Leaving the notebook / the app closing: the editor's typing first, then saved (the journal keeps the edits when this cannot finish).
 onBeforeUnmount(() => {
   endHandOver()
   // Vue does not wait for an unmount: the close runs on its own, queued after every edit the flush made
   flushEditor().then(() => notebook.close()).catch(reportSaveFailed)
 })
+/** Typing counts as unsaved from the key itself: a close right after it asks too. */
+function noteTyped(event: Event) {
+  if (!(event.target as HTMLElement | null)?.closest?.('[contenteditable="true"]')) return      // the search bar, a switch
+  notebook.noteTyped(event.type === 'input' && !!(event as InputEvent).isComposing)
+}
 useEventListener(hostWindow, 'pagehide', () => {
-  flushEditor().then(() => notebook.save()).catch(reportSaveFailed)
+  flushEditor().then(() => notebook.leave()).catch(reportSaveFailed)
 })
 
+const paneNavigation = usePaneNavigation()
+useEventListener(hostWindow, 'keydown', saveNow)
 function saveNow(event: KeyboardEvent) {
-  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.code !== 'KeyS') return
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.code !== 'KeyS' || event.defaultPrevented || savingAs.value) return
+  // nothing has the focus (just opened, a dialog answered): the pane that takes the page keys saves, never behind an open dialog
+  const { document } = hostWindow
+  const inside = !!rootElement.value?.contains(event.target as Node | null)
+  if (!inside && (event.target !== document.body || paneNavigation.takesKeys === false || document.querySelector('[aria-modal="true"]'))) return
   event.preventDefault()
   flushEditor().then(() => notebook.save()).catch(reportSaveFailed)
 }
 </script>
 
 <template>
-  <div class="notebook-fast-doc-view" ref="rootElement" @keydown="saveNow">
+  <div class="notebook-fast-doc-view" ref="rootElement" :inert="savingAs" @input="noteTyped" @compositionend="noteTyped">
+    <ConfirmDialog
+      v-if="askingDelete" :title="$t('notebooks.delete.title', { title: props.location.title })" :desc="$t('notebooks.delete.text')"
+      :extra-label="$t('notebooks.delete.recycle')" :confirm-label="$t('notebooks.delete.permanent')" enter-action="extra" take-focus
+      @extra="deleteNotebook(false)" @confirm="deleteNotebook(true)" @cancel="endDeleteQuestion"
+    />
+    <!-- Enter, Escape and a click beside it keep the edits: only Delete drops them -->
+    <ConfirmDialog
+      v-if="askingRecovered" :title="$t('fastDocView.saveFile.recoveredTitle')" :desc="$t('fastDocView.saveFile.recoveredText', { name: props.location.title })"
+      :extra-label="$t('fastDocView.saveFile.recoveredRestore')" :confirm-label="$t('fastDocView.saveFile.recoveredDiscard')" enter-action="extra" take-focus
+      @extra="keepRecovered" @confirm="dropRecovered" @cancel="keepRecovered"
+    />
+    <ConfirmDialog
+      v-if="rescuedPath" :title="$t('notebooks.rescued.title')" :desc="$t('notebooks.rescued.text', { name: props.location.title, path: rescuedPath })"
+      :extra-label="$t('notebooks.rescued.open')" :cancel-label="$t('components.close')" no-confirm enter-action="cancel" take-focus
+      @extra="openRescued" @cancel="rescuedTold"
+    />
     <!-- keyed by the file: FastDocViewPage reads its file once -->
     <FastDocViewPage v-if="session" :key="session.filePath" :editing="session" />
+    <!-- the editor's ribbon over a notebook not made yet (same component and actions; a press makes the notebook) -->
+    <FastDocViewRibbon
+      v-if="!session && !notebook.isLoading.value && !props.location.filePath"
+      :formatting="draftRibbon.formatting" :clipboard="draftRibbon.clipboard" :editing="draftRibbon.editing" :notes="draftRibbon.notes" :paragraph="draftRibbon.paragraph" :styles="draftRibbon.styles" :table="draftRibbon.table"
+    />
     <div
-      v-if="(!session && !notebook.isLoading.value) || handingOver"
-      ref="draftElement"
-      class="notebook-draft word-document"
-      :class="{ 'is-empty': draft.length === 1 && !draft[0], 'is-handing-over': handingOver }"
-      :data-placeholder="$t('notebooks.editorPlaceholder')"
-      contenteditable="true"
-      spellcheck="true"
-      dir="rtl"
-      @beforeinput="onDraftInput"
-      @compositionstart="onDraftCompositionStart"
-      @compositionend="onDraftCompositionEnd"
-    ><p v-for="(line, index) in draft" :key="`${draftKey}-${index}`">{{ line || '\u200b' }}</p></div>
+      v-if="(!session && !notebook.isLoading.value && !props.location.filePath) || handingOver"
+      ref="draftPages" class="notebook-draft-pages" :class="{ 'is-handing-over': handingOver }" @mousedown.self.prevent="focusDraft"
+    >
+      <div
+        ref="draftElement"
+        class="notebook-draft word-document"
+        :class="{ 'is-empty': draft.length === 1 && !draft[0], flat: settings.fastDocViewFlatPages }"
+        :style="{ zoom: draftZoom }"
+        :data-placeholder="$t('notebooks.editorPlaceholder')"
+        contenteditable="true"
+        spellcheck="true"
+        dir="rtl"
+        @beforeinput="onDraftInput"
+        @compositionstart="onDraftCompositionStart"
+        @compositionend="onDraftCompositionEnd"
+        @keydown="onDraftFormatKey"
+      ><p v-for="(runs, index) in draftRuns" :key="`${draftKey}-${index}`"><template v-if="runs.length"><span
+        v-for="(run, at) in runs" :key="at" :class="{ 'draft-bold': run.looks.bold, 'draft-italic': run.looks.italic, 'draft-underline': run.looks.underline }"
+      >{{ run.text }}</span></template><template v-else>{{ '\u200b' }}</template></p></div>
+    </div>
   </div>
 </template>
 
 <style scoped>
 .notebook-fast-doc-view {
   position: relative;
+  display: flex;
+  flex-direction: column;
   height: 100%;
   min-height: 0;
 }
 /* the draft while the editor comes up: unseen and untouchable, it only keeps the focus and takes the keys */
-.notebook-draft.is-handing-over {
+.notebook-draft-pages.is-handing-over {
   position: absolute;
   inset: 0;
   opacity: 0;
   pointer-events: none;
 }
+/* the Pages view's look (PagedViewHost.vue, pagedView.ts): the paper follows the theme on the grey around it */
+.notebook-draft-pages {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable; /* the page's zoom follows the width: never the scrollbar's coming and going */
+  background: var(--bg-secondary);
+}
+/* the template's page and text (NotebookTemplate.cs): A4, 2.54 cm margins, 12 pt, 1.25 of the font's single line (1.15) */
 .notebook-draft {
   position: relative;
-  height: 100%;
-  padding: 32px var(--page-gutter, 48px);
+  box-sizing: border-box;
+  width: calc(11906px / 15);
+  min-height: calc(16838px / 15);
+  margin: 16px auto;
+  padding: 96px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  font-family: 'Frank Ruehl Libre', 'Times New Roman', serif;
+  font-size: 12pt;
+  line-height: 1.4375;
   outline: none;
-  overflow: auto;
   caret-color: var(--accent-color);
 }
 .notebook-draft ::selection {
   background: color-mix(in srgb, var(--accent-color) 28%, transparent);
 }
+.notebook-draft.flat { box-shadow: none; }
 .notebook-draft p {
-  margin: 0;
+  margin: 0 0 6pt;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
+.draft-bold { font-weight: bold; }
+.draft-italic { font-style: italic; }
+.draft-underline { text-decoration: underline; }
 .notebook-draft.is-empty::before {
   content: attr(data-placeholder);
   position: absolute;
-  inset-inline: var(--page-gutter, 48px);
+  inset-inline: 96px;
   color: var(--text-secondary);
   opacity: 0.7;
   font-style: italic;

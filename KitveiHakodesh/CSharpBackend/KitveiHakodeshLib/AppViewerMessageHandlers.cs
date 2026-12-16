@@ -132,8 +132,17 @@ namespace KitveiHakodeshLib
                                     && KitveiHakodeshLib.Pdf.WordToPdfConverter.Cancel(cancelPath.GetString()),
                             });
                             break;
+                        // Polled by the page while a conversion runs: the step it is at (0 = none runs).
+                        case "localFileConversionProgress":
+                            _bridge.Reply(id, new
+                            {
+                                stage = root.TryGetProperty("filePath", out var progressPath)
+                                    ? KitveiHakodeshLib.Pdf.WordToPdfConverter.StageOf(progressPath.GetString()) : 0,
+                            });
+                            break;
                         case "openInDefaultApp": _localFile.HandleOpenInDefaultApp(root, id); break;
                         case "revealInFolder": _localFile.HandleRevealInFolder(root, id); break;
+                        case "deleteNotebookFile": _localFile.HandleDeleteNotebookFile(root, id); break;
                         case "openUrlInSystemBrowser": HandleOpenUrlInSystemBrowser(root, id); break;
                         // A website's iframe gained / lost focus: app shortcuts are taken from it meanwhile (AppViewerSiteShortcuts.cs).
                         case "siteFrameMemory": await HandleSiteFrameMemory(id); break;
@@ -143,6 +152,8 @@ namespace KitveiHakodeshLib
                             break;
                         case "writePdfTail": _localFile.HandleWritePdfTail(root, id); break;
                         case "writePdfFile": _localFile.HandleWritePdfFile(root, id); break;
+                        case "convertFileToDocx": await _localFile.HandleConvertFileToDocx(root, id); break;
+                        case "pickDocxSavePath": _localFile.HandlePickDocxSavePath(root, id, this); break;
                         case "savePdfAs": _localFile.HandleSavePdfAs(root, id, this); break;
                         case "printPdfFile": _localFile.HandlePrintPdfFile(root, id, this); break;
                         case "cancelPrintPdfFile": _localFile.HandleCancelPrintPdfFile(id); break;
@@ -150,7 +161,7 @@ namespace KitveiHakodeshLib
                         case "disposeLocalFileHost": _localFile.HandleDisposeLocalFileHost(root, id); break;
                         case "htmlPageMode": _localFile.HandleHtmlPageMode(root, id); break;
                         case "appReady": PdfOpenLog.Startup("page appReady"); HandleAppReady(id); break;
-                        // The restored view has fetched and painted: the snapshot splash can go.
+                        // The restored view has fetched and painted (a no-op hide when the splash already went).
                         case "contentReady": PdfOpenLog.Startup("page contentReady"); _HideSplash(); OnContentReady(); break;
                         case "persistenceFlushed": _persistenceFlushAck?.TrySetResult(true); break;
                         case "unsavedQuitConfirmed": UnsavedQuitConfirmed(); break;
@@ -175,11 +186,14 @@ namespace KitveiHakodeshLib
                         case "cancelWordExport": HandleCancelWordExport(root, id); break;
                         case "copyImageToClipboard": HandleCopyImageToClipboard(root, id); break;
                         case "setTheme": HandleSetTheme(root, id); break;
+                        case "setPageZoom": HandleSetPageZoom(root, id); break;
                         case "tabsChanged": HandleTabsChanged(root, id); break;
                         case "tabIcons": HandleTabIcons(root, id); break;
                         case "captionAreas": HandleCaptionAreas(id); break;
                         case "tabDrag": HandleTabDrag(root, id); break;
                         case "stripLayout": HandleStripLayout(root, id); break;
+                        // The home page history, for the taskbar jump list (desktop app only; a no-op elsewhere).
+                        case "taskbarJumpList": HandleTaskbarJumpList(root); break;
                         default: _bridge.Reply(id, new { error = "Unknown action: " + action }); break;
                     }
                 }
@@ -192,6 +206,18 @@ namespace KitveiHakodeshLib
                 // the truncated form made those failures undiagnosable from the field.
                 if (id != null) _bridge.Reply(id, new { error = ex.ToString() });
             }
+        }
+
+        // Fire-and-forget (no reply): { category, items: [{ id, title, description }] }, most used first.
+        private void HandleTaskbarJumpList(JsonElement root)
+        {
+            string Text(JsonElement e, string name) =>
+                e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
+            var items = new System.Collections.Generic.List<TaskbarJumpList.Item>();
+            if (root.TryGetProperty("items", out var list) && list.ValueKind == JsonValueKind.Array)
+                foreach (var e in list.EnumerateArray())
+                    items.Add(new TaskbarJumpList.Item { Id = Text(e, "id"), Title = Text(e, "title"), Description = Text(e, "description") });
+            TaskbarJumpList.Set(Text(root, "category"), items);
         }
 
         private void HandleGetWordSynonyms(JsonElement root, string id)
@@ -425,6 +451,12 @@ namespace KitveiHakodeshLib
                 var dailyLearning = _pendingDailyLearning;
                 _pendingDailyLearning = null;
                 PushOpenDailyLearning(dailyLearning);
+            }
+            if (_pendingRecentLocation != null)
+            {
+                var recent = _pendingRecentLocation;
+                _pendingRecentLocation = null;
+                PushOpenRecentLocation(recent);
             }
             if (_pendingCalendarWindow)
             {

@@ -7,9 +7,10 @@ import { watchDebounced } from '@vueuse/core'
 import { useHostWindow } from '@/composables/detachedWindow/hostWindow'
 import { useIsInNavSidePanel } from '@/layout/useNavSidePanel'
 import { usePaneNavigation } from '@/composables/usePaneNavigation'
-import { OPENS_ALWAYS_IN_NEW_TAB } from '@/composables/useOpenInNewTab'
+import { searchResultOpensNewTab } from '@/composables/useOpenInNewTab'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { useTabStore } from '@/stores/tabStore'
+import { searchPageStateId } from '@/stores/tabStatePersistence'
 import { useLocalFileStore } from '@/stores/localFileStore'
 import { useLocalPathDisplayStore } from '@/stores/localPathDisplayStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
@@ -35,7 +36,7 @@ import { useFolderIndexes } from '@/features/user-space/useFolderIndexes'
 import { isSameOrUnder } from '@/features/user-space/folderSearchScope'
 import FullTextSearchFilterPanel from '@/features/full-text-search/FullTextSearchFilterPanel.vue'
 import type { CategoryNode, LocalFileItem } from '@/features/book-catalog/bookCatalogTree'
-import { folderIndexUnsearchableFiles, listLocalFolder } from '@/webview-host/bridge'
+import { folderIndexUnsearchableFiles, listLocalFolder, navigatesDestinationsInPlace } from '@/webview-host/bridge'
 import HebrewBooksSearchIndexPanel from './HebrewBooksSearchIndexPanel.vue'
 import { hebrewBooksSearchOwner } from './hebrewBooksSearchOwner'
 
@@ -51,6 +52,7 @@ const paneNavigation = usePaneNavigation()
 const hostWindow = useHostWindow()
 const inSidePanel = useIsInNavSidePanel()
 const tabId = paneNavigation.activeTabId
+const stateId = searchPageStateId('hb', tabId, navigatesDestinationsInPlace)
 const tabStore = useTabStore()
 const localFileStore = useLocalFileStore()
 const pathDisplay = useLocalPathDisplayStore()
@@ -112,7 +114,6 @@ const showOptionsCard = computed(() => (!indexesLoaded.value || indexReady.value
 
 const zoom = ref<number>(ZOOM_CONFIG.DEFAULT)
 const isSearchActive = computed(() => paneNavigation.activeTab?.route === '/hebrewbooks-search')
-useZoomHandler({ zoom, enabled: isSearchActive })
 // a book downloaded since is being indexed: its progress shows when the page is back
 watch(isSearchActive, (active) => { if (active) void refreshIndexes() })
 const resultsListRef = ref<InstanceType<typeof FolderTextSearchResultsList> | null>(null)
@@ -135,6 +136,8 @@ watch(sortOrder, (order) => {
 
 const searchBarRef = ref<InstanceType<typeof FullTextSearchBar> | null>(null)
 const layoutRef = ref<InstanceType<typeof FullTextSearchLayout> | null>(null)
+// On this page's own element, like the library search: each open search zooms only its own results.
+useZoomHandler({ zoom, target: computed(() => (layoutRef.value?.$el as HTMLElement | undefined) ?? null), enabled: isSearchActive })
 const optionsPanelRef = computed(() => (layoutRef.value?.optionsPanel ?? null) as HTMLElement | null)
 const filterPanelRef = ref<HTMLElement | null>(null)
 const panelToggles = computed(() => ({
@@ -256,7 +259,7 @@ function bookNumber(path: string): string {
 /** Opens the book's PDF at the hit page, with the search in its search bar; in the results' own tab (Back returns to them). */
 async function openHit(path: string, page: number, _isNote = false, isPdfPage = false, openInNewTab = false) {
   try {
-    openInNewTab ||= OPENS_ALWAYS_IN_NEW_TAB
+    openInNewTab = searchResultOpensNewTab(openInNewTab)
     const name = path.substring(Math.max(path.lastIndexOf('\\'), path.lastIndexOf('/')) + 1)
     const title = pathDisplay.titleOf(path, false) || bookNumber(path)
     const pdf = {
@@ -283,8 +286,8 @@ function forgetScroll() {
 }
 async function saveScroll(pos: { scrollIndex: number; scrollOffset: number }) {
   lsSet(scrollMirrorKey, { i: pos.scrollIndex, o: pos.scrollOffset })
-  const existing = (await tabStore.getTabViewState(tabId)) ?? {}
-  tabStore.setTabViewState(tabId, { ...existing, searchScrollIndex: pos.scrollIndex, searchScrollOffset: pos.scrollOffset })
+  const existing = (await tabStore.getTabViewState(stateId)) ?? {}
+  tabStore.setTabViewState(stateId, { ...existing, searchScrollIndex: pos.scrollIndex, searchScrollOffset: pos.scrollOffset })
 }
 
 // A fresh navigation to this page starts blank; Back/Forward, a tab switch or a reload brings the last search back.
@@ -294,13 +297,13 @@ restoring.value = !startFresh
 if (restoring.value) searchQuery.value = lsGet<string>(queryMirrorKey) ?? ''
 // Text typed but not searched before a tab switch comes back too (issue #416); a fresh navigation starts blank.
 // Always registered: its unmount save also replaces a draft left from before a fresh navigation.
-const savedDraft = useTabText('hebrewbooks-search', searchQuery, { restore: false, tabId })
+const savedDraft = useTabText('hebrewbooks-search', searchQuery, { restore: false, tabId, persist: true })
 const typedDraft = freshNavigation ? undefined : savedDraft
 if (typedDraft) searchQuery.value = typedDraft
 
 async function restoreSavedResults() {
   if (startFresh) return
-  const saved = await tabStore.getTabViewState(tabId)
+  const saved = await tabStore.getTabViewState(stateId)
   const mirror = lsGet<{ i: number; o: number }>(scrollMirrorKey)
   if (mirror) restoredScroll.value = mirror
   else if (saved?.searchScrollIndex != null) restoredScroll.value = { i: saved.searchScrollIndex, o: saved.searchScrollOffset ?? 0 }

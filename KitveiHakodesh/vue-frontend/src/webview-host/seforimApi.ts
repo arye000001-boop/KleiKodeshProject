@@ -229,6 +229,24 @@ export async function getHebrewBooksEditions(
   }
 }
 
+/** A text book that a scanned edition (a PDF) is an edition of. */
+export interface ScannedEditionTextBook {
+  bookId: number
+  title: string
+  /** Found only by its title: it may be another author's book of the same name. */
+  byName?: boolean
+}
+
+/** The text books the PDF is an edition of, by its HebrewBooks id or its path - else the book titled one of `names`; [] when none. */
+export async function getScannedEditionTextBooks(pdf: { hbId?: string | null; filePath?: string | null; names?: string[] }): Promise<ScannedEditionTextBook[]> {
+  const result = await seforimOp<{ books: ScannedEditionTextBook[] }>('getScannedEditionTextBooks', {
+    hbId: pdf.hbId ?? null,
+    filePath: pdf.filePath ?? null,
+    names: pdf.names ?? [],
+  })
+  return result.books ?? []
+}
+
 /** The user's own scanned editions of a book, newest first; [] on any failure. */
 export async function listUserEditions(bookId: number, localFolder?: string | null): Promise<UserEdition[]> {
   if (bookId <= 0) return []
@@ -313,6 +331,42 @@ function tocEntriesFromColumns(c: TocColumns): TocEntry[] {
     entries[i] = entry
   }
   return entries
+}
+
+/** Where the reader's place is in another book, and how it was found (Core ResolveParallelPlace). */
+export interface ParallelPlace {
+  targetLineId: number | null
+  targetLineIndex: number | null
+  method: 'link' | 'linkViaBase' | 'refSeif' | 'refSiman' | 'toc' | 'none'
+  warning: string | null
+  /** The TOC section holding the found line: its entry and line range [lineIndex, endIndex). */
+  section: ParallelSection | null
+}
+
+export interface ParallelSection {
+  entryId: number
+  parentId: number | null
+  level: number
+  text: string
+  lineId: number
+  lineIndex: number
+  endIndex: number
+}
+
+/** The line of `targetBookId` at the reader's place: its line in a library book, or a document's title path (root first). */
+export async function resolveParallelPlace(
+  place: { readerBookId: number; readerLineId: number } | { titlePath: readonly string[] },
+  targetBookId: number,
+): Promise<ParallelPlace> {
+  const args = 'titlePath' in place
+    ? { readerBookId: 0, readerLineId: null, targetBookId, titlePath: [...place.titlePath] }
+    : { readerBookId: place.readerBookId, readerLineId: place.readerLineId, targetBookId, titlePath: null }
+  return seforimOp<ParallelPlace>('resolveParallelPlace', args)
+}
+
+/** Builds the books' parallel-place profiles ahead of the first follow (a linked panel calls it when it links a book). */
+export async function prepareParallelPlace(bookIds: number[]): Promise<{ warning: string | null }> {
+  return seforimOp<{ warning: string | null }>('prepareParallelPlace', { bookIds })
 }
 
 export async function getAllTocEntries(bookId: number): Promise<TocEntry[]> {

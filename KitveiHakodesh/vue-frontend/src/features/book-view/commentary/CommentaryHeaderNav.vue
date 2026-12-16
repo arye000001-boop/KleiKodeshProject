@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, h } from 'vue'
+import CommentaryCommentatorPicker from './CommentaryCommentatorPicker.vue'
 import {
   IconChevronDown20Regular,
   IconChevronUp20Regular,
@@ -27,6 +28,8 @@ const props = defineProps<{
   /** The active group's index in `groups` (-1: none). */
   activeIndex: number
   scrollToGroupIndex: (index: number) => void
+  /** Loads every group's title (the commentator picker lists them all). */
+  ensureGroupDetails?: () => Promise<void>
   filterVisible?: boolean
   /** The panel is shown in its own window. */
   detached?: boolean
@@ -43,6 +46,8 @@ const emit = defineEmits<{
   'toggle-follows-book': []
   close: []
   'set-sync-mode': [mode: CommentarySyncMode]
+  /** Previous/next section of the commentator shown in the picker (same as its own header's buttons). */
+  'navigate-section': [direction: 'next' | 'prev', bookId: number]
 }>()
 
 const filterBtnRef = ref<HTMLElement | null>(null)
@@ -51,7 +56,7 @@ defineExpose({ filterBtnRef })
 
 // ── Overflow ──────────────────────────────────────────────────────────────────
 // A narrow panel cannot hold every button: they collapse into a "more" menu, worst-first, the way the
-// book toolbar's do. The filter, search and close buttons always stay. Widths are a button (24) plus the row's gap (2).
+// book toolbar's do. The filter button always stays. Widths are a button (24) plus the row's gap (2).
 const navEl = ref<HTMLElement | null>(null)
 const navWidth = useHostElementSize(navEl).width
 const hostWindow = useHostWindow()
@@ -63,16 +68,33 @@ const contentWidth = computed(() => {
   const style = hostWindow.getComputedStyle(el)
   return el.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0)
 })
-type OverflowKey = 'detach' | 'follow' | 'sync' | 'groups'
-const COLLAPSE_ORDER: OverflowKey[] = ['detach', 'follow', 'sync', 'groups']
-const ITEM_WIDTH: Record<OverflowKey, number> = { detach: 26, follow: 26, sync: 26, groups: 52 }
-const FIXED_WIDTH = 26 + 26 + 26 + 26 // the filter, book, search and close buttons
+// The three at the left edge (close, pop-out, search) go first, then the rest.
+type OverflowKey = 'close' | 'detach' | 'search' | 'follow' | 'sync' | 'groups'
+const COLLAPSE_ORDER: OverflowKey[] = ['close', 'detach', 'search', 'follow', 'sync', 'groups']
+const ITEM_WIDTH: Record<OverflowKey, number> = { close: 26, detach: 26, search: 26, follow: 26, sync: 26, groups: 52 }
+// The commentator list keeps up to 160px before any button gives way: its name matters more than them.
+// A short name needs less: reserve only its real width, so buttons do not collapse beside empty room.
+const LIST_RESERVE = 160
+const pickerRef = ref<InstanceType<typeof CommentaryCommentatorPicker> | null>(null)
+const pickerEl = computed(() => (pickerRef.value?.$el as HTMLElement | undefined) ?? null)
+const pickerBoxWidth = useHostElementSize(pickerEl).width
+/** The picker's natural width, not its flexed box: a squeezed picker must not shrink its own reserve. */
+const pickerWidth = computed(() => {
+  void pickerBoxWidth.value
+  void props.groups[props.activeIndex]
+  const el = pickerEl.value
+  if (!el) return 0
+  // The input shrinks with the wrapper; its text overflows inside it, so add back what it hides.
+  const input = el.querySelector<HTMLElement>('.picker-input')
+  return el.scrollWidth + (input ? input.scrollWidth - input.clientWidth : 0)
+})
+const fixedWidth = computed(() => 26 + Math.min(pickerWidth.value || LIST_RESERVE, LIST_RESERVE)) // the filter button, and the commentator list
 const MORE_WIDTH = 26 // the more button: only counted once something has to collapse
 const collapsedKeys = computed<Set<OverflowKey>>(() => {
   const collapsed = new Set<OverflowKey>()
   const present = COLLAPSE_ORDER.filter((key) => key !== 'follow' || props.detached)
   if (!contentWidth.value) return collapsed
-  let used = FIXED_WIDTH + present.reduce((sum, key) => sum + ITEM_WIDTH[key], 0)
+  let used = fixedWidth.value + present.reduce((sum, key) => sum + ITEM_WIDTH[key], 0)
   // Nothing collapses (and no more button shows) until the row really does not fit.
   if (used <= contentWidth.value) return collapsed
   used += MORE_WIDTH
@@ -102,7 +124,9 @@ const moreItems = computed<ContextMenuItem[]>(() => {
   ])
   if (collapsed.has('follow')) group([{ icon: props.followsBook ? IconLink20Regular : IconLinkDismiss20Regular, label: props.followsBook ? t('bookView.commentary.followBookStop') : t('bookView.commentary.followBookStart'), action: () => emit('toggle-follows-book') }])
   if (collapsed.has('sync')) group([{ type: 'submenu', icon: syncIcon.value, label: t('bookView.commentary.sync'), items: syncMenuItems.value }])
+  if (collapsed.has('search')) group([{ icon: IconSearch20Regular, label: t('bookView.toolbar.search'), action: () => emit('toggle-search') }])
   if (collapsed.has('detach')) group([{ icon: DetachGlyph, label: props.detached ? t('bookView.commentary.attach') : t('bookView.commentary.detach'), action: () => emit('toggle-detached') }])
+  if (collapsed.has('close')) group([{ icon: IconMinimize20Regular, label: t('bookView.commentary.closePanel'), action: () => emit('close') }])
   return items
 })
 // ── Sync ──────────────────────────────────────────────────────────────────────
@@ -146,7 +170,7 @@ const hasNext = computed(
 
 <template>
   <!-- Always RTL, even in English UI: it sits over Hebrew text. Right to left: filter,
-       previous/next commentator | spacer | sync, follow, search, more, pop-out, close (far left). -->
+       previous/next commentator | commentator list | sync, follow, search, more, pop-out, close (far left). -->
   <div ref="navEl" class="nav" dir="rtl">
     <button
       ref="filterBtnRef"
@@ -175,7 +199,8 @@ const hasNext = computed(
       <IconChevronDown20Regular />
     </button>
     </template>
-    <div class="spacer" />
+    <!-- The commentator picker: shows the current one; type to sort this line's commentators. -->
+    <CommentaryCommentatorPicker ref="pickerRef" class="commentator-picker" :groups="groups" :active-index="activeIndex" :load-names="ensureGroupDetails" @pick="navigateToGroup" />
     <button
       v-if="!collapsedKeys.has('sync')"
       ref="syncBtnRef"
@@ -202,6 +227,7 @@ const hasNext = computed(
     </button>
     <!-- Opens the find bar scoped to this panel. -->
     <button
+      v-if="!collapsedKeys.has('search')"
       class="btn c-pointer hover-bg"
       data-testid="commentary-search"
       :title="$t('bookView.toolbar.search')"
@@ -233,6 +259,7 @@ const hasNext = computed(
       <PaneWindowGlyph :kind="detached ? 'pop-in' : 'pop-out'" />
     </button>
     <button
+      v-if="!collapsedKeys.has('close')"
       class="btn c-pointer hover-bg"
       data-testid="commentary-close"
       :title="$t('bookView.commentary.closePanel')"
@@ -284,8 +311,9 @@ const hasNext = computed(
   opacity: 0.3;
   pointer-events: none;
 }
-.spacer {
-  flex: 1;
-  min-width: 0;
+.commentator-picker {
+  /* As wide as its text (the picker sizes to it); the free room stays after it. */
+  flex: 0 1 auto;
+  margin-inline-end: auto;
 }
 </style>

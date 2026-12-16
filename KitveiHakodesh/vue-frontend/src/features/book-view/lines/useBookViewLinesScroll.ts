@@ -58,6 +58,8 @@ export interface BookViewLinesScrollProps {
   commentaryPersistState?: () => CommentaryPanelLiveStates
   /** The TOC panel's state, read at save time like the commentary panels'. */
   tocPersistState?: () => TocPersistState
+  /** The side panel is open: saved as soon as it opens or closes. */
+  tocVisible?: boolean
   /**
    * The alternate version the text is being read in, by versionTitle — read at save
    * time like the panels above. null = the book's merged text.
@@ -214,12 +216,11 @@ export function useBookViewLinesScroll(
 
   let lastKnownPos: { scrollIndex: number; scrollOffset: number } | null = null
 
-  /** Copy for storage: the reader's search input only — see CommentaryTreeStatePersist. */
+  /** Copy for storage: the reader's custom groups only — see CommentaryTreeStatePersist. */
   function cloneFilterState(state: CommentaryTreeState): CommentaryTreeStatePersist {
-    return {
-      searchQuery: state.searchQuery,
-      tokens: [...state.tokens],
-    }
+    return state.groups.length
+      ? { groups: state.groups.map((group) => ({ name: group.name, books: group.books.map((book) => ({ ...book })) })) }
+      : {}
   }
 
   /** Every panel's state for this save. */
@@ -280,6 +281,9 @@ export function useBookViewLinesScroll(
       versionTitle,
     })
   }
+
+  // The side panel opened or closed: saved now (no scroll may follow before a tab switch).
+  watch(() => props.tocVisible, () => { void savePos() })
 
   watch(
     () => props.commentaryVisible,

@@ -394,6 +394,63 @@ namespace KitveiHakodeshLib.LocalFile
             catch (Exception ex) { _bridge.ReplyError(id, ex); }
         }
 
+        /// <summary>Deletes a notebook (to the Recycle Bin, or for good): the rules in NotebookFileDeletion.</summary>
+        public void HandleDeleteNotebookFile(JsonElement root, string id)
+        {
+            try
+            {
+                string error = NotebookFileDeletion.Delete(root.GetProperty("folder").GetString(), root.GetProperty("filePath").GetString(),
+                    root.GetProperty("permanent").GetBoolean());
+                _bridge.Reply(id, error == null ? (object)new { ok = true } : new { error });
+            }
+            catch (Exception ex) { _bridge.ReplyError(id, ex); }
+        }
+
+        /// <summary>Converts a Word-readable file to a .docx where the user picked, through Word. Replies { ok } | { error }; its
+        /// steps and cancel are the PDF conversion's (localFileConversionProgress, cancelLocalFileConversion).</summary>
+        public async Task HandleConvertFileToDocx(JsonElement root, string id)
+        {
+            try
+            {
+                string source = root.GetProperty("filePath").GetString();
+                string target = root.GetProperty("targetPath").GetString();
+                if (!File.Exists(source)) { _bridge.Reply(id, new { error = HostText.FileNotFound }); return; }
+                await WordToPdfConverter.ConvertWordToDocxAsync(source, target);
+                _bridge.Reply(id, new { ok = true });
+            }
+            catch (Exception ex) { _bridge.ReplyError(id, ex); }
+        }
+
+        /// <summary>Where to write a .docx (Save As, a converted file): the Save dialog, opened on the file's own name and folder. Replies { filePath } |
+        /// { cancelled }; the service writes the file (fastDocViewSaveEditsAsCopy).</summary>
+        public void HandlePickDocxSavePath(JsonElement root, string id, Control owner)
+        {
+            // Read out of `root` before BeginInvoke: its JsonDocument is disposed when this returns.
+            string current = root.TryGetProperty("filePath", out var fp) && fp.ValueKind == JsonValueKind.String ? fp.GetString() : null;
+            owner.BeginInvoke(new Action(() =>
+            {
+                try
+                {
+                    using (var dlg = new SaveFileDialog())
+                    {
+                        dlg.Title = HostText.SaveFileTitle;
+                        dlg.Filter = "Word (*.docx)|*.docx";
+                        dlg.DefaultExt = "docx";
+                        dlg.AddExtension = true;
+                        dlg.OverwritePrompt = true;
+                        if (!string.IsNullOrEmpty(current))
+                        {
+                            dlg.FileName = Path.GetFileName(current);
+                            string folder = Path.GetDirectoryName(current);
+                            if (Directory.Exists(folder)) dlg.InitialDirectory = folder;
+                        }
+                        _bridge.Reply(id, dlg.ShowDialog(owner) == DialogResult.OK ? (object)new { filePath = dlg.FileName } : new { cancelled = true });
+                    }
+                }
+                catch (Exception ex) { _bridge.ReplyError(id, ex); }
+            }));
+        }
+
         /// <summary>PDF viewer TOC autosave: write an incremental-save tail back into the file
         /// (rules in PdfIncrementalSaveWriter). Bytes arrive base64 over the JSON bridge.</summary>
         public void HandleWritePdfTail(JsonElement root, string id)
@@ -967,6 +1024,9 @@ namespace KitveiHakodeshLib.LocalFile
                 // An unknown or closed slot: a plain 404 (left unanswered, the made-up host would go to DNS).
                 if (slot < 0 || !_servedFolderBySlot.TryGetValue(slot, out string folder))
                 {
+                    // A slot the other process (Word pane / desktop app, one shared profile) has open: its page's
+                    // service worker may reach this process first. Left unanswered, WebView2 hands it on to that one.
+                    if (slot >= 0 && e.RequestedSourceKind == CoreWebView2WebResourceRequestSourceKinds.ServiceWorker) return;
                     e.Response = Plain(core, 404, "Not Found", "", "not open");
                     return;
                 }
@@ -1204,10 +1264,20 @@ namespace KitveiHakodeshLib.LocalFile
 
         public void Clear() { _byPath.Clear(); _byToken.Clear(); }
 
+        private bool KnowsToken(Uri uri)
+        {
+            string[] parts = uri.AbsolutePath.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
+            return parts.Length > 0 && _byToken.ContainsKey(parts[0]);
+        }
+
         private void OnRequested(object sender, CoreWebView2WebResourceRequestedEventArgs e)
         {
             Uri uri;
             if (!Uri.TryCreate(e.Request.Uri, UriKind.Absolute, out uri) || !uri.Host.Equals(Host, StringComparison.OrdinalIgnoreCase)) return;
+            // The Word pane and the desktop app share one browser profile: a service worker's request may reach
+            // either process (measured: the one that joined last gets it first). A token another process opened is
+            // left unanswered, so WebView2 hands the request on to the process that knows it.
+            if (e.RequestedSourceKind == CoreWebView2WebResourceRequestSourceKinds.ServiceWorker && !KnowsToken(uri)) return;
             var env = ((CoreWebView2)sender).Environment;
             var timer = System.Diagnostics.Stopwatch.StartNew();
             try

@@ -1,4 +1,29 @@
 {
+  "editFile": {
+    "enable": "Edit",
+    "stop": "Stop editing",
+    "convertTitle": "Convert to .docx",
+    "convertText": "Only a .docx file can be edited.\nSome formatting may change or be lost in the conversion.\nThe original file will not change.",
+    "convert": "Convert...",
+    "cancelConvert": "Cancel the conversion",
+    "writingDocx": "Writing the .docx file...",
+    "converted": "The file was converted and opened for editing",
+    "convertFailed": "The file could not be converted: {message}"
+  },
+  "saveFile": {
+    "recoveredTitle": "Unsaved changes found",
+    "recoveredText": "The file \"{name}\"\nThe app closed before your changes were saved.\nYou can restore them and go on, or delete them.",
+    "recoveredRestore": "Restore",
+    "recoveredDiscard": "Delete",
+    "save": "Save",
+    "saveAs": "Save As...",
+    "autoSave": "AutoSave",
+    "busy": "The file is open in another program (Word) and was not saved. Close it there and save again.",
+    "autoSaveHint": "Every change is saved into the file by itself",
+    "autoSaveOn": "From now on every change is saved into the file by itself",
+    "saved": "The file was saved",
+    "failed": "The file could not be saved: {message}"
+  },
   "loading": "Opening document...",
   "loadError": "The document could not be opened",
   "noFileOpen": "No file open",
@@ -11,11 +36,16 @@
   "zoomOut": "Zoom out (Ctrl-)\nText: {text}% {'|'} Notes: {notes}%\nReset: Ctrl+0",
   "footnote": "Footnote",
   "endnote": "Endnote",
-  "openAsPdf": "Open as PDF (through Word)",
+  "openAsPdf": "Convert to PDF through Word",
   "openAsPdfFailed": "The document could not be opened as PDF",
   "indexBuildFailed": "Only part of the document could be loaded. Open the file again to load the rest.",
   "cancelOpenAsPdf": "Cancel the conversion to PDF",
-  "convertingToast": "The document must first be converted to PDF through Word - please wait...",
+  "pdfConversion": {
+    "startingWord": "Starting Word...",
+    "openingDocument": "Opening the document...",
+    "preparingDocument": "Preparing the document...",
+    "writingPdf": "Creating the PDF..."
+  },
   "openConvertedPdf": "The PDF is ready - click to open it",
   "openInDefaultApp": "Open in the default program",
   "openInDefaultAppFailed": "The file could not be opened in another program",
@@ -97,20 +127,29 @@
   "pageNumberRight": "Right",
   "pageNumberHebrew": "Hebrew numerals (א, ב, ג)",
   "findReplace": {
+    "replacePlaceholder": "Replace",
+    "find": "Find",
+    "noResults": "No results",
+    "position": "{position} of {count}",
+    "toggleReplace": "Toggle replace",
     "matchCase": "Match case",
     "wholeWord": "Match whole word",
     "regex": "Use regular expression",
-    "invalidRegex": "Invalid (or too slow) regular expression",
-    "toggleReplace": "Replace",
-    "replacePlaceholder": "Replace",
-    "replace": "Replace (Enter)",
+    "previous": "Previous match",
+    "next": "Next match",
+    "inSelection": "Find in selection",
+    "close": "Close (Escape)",
+    "preserveCase": "Preserve case",
+    "replace": "Replace",
+    "replaceTitle": "Replace (Enter)",
     "replaceAll": "Replace all",
     "replaceAllTitle": "Replace all (Ctrl+Enter)",
     "replacedAll": "Replaced {count}",
+    "notTogether": "The words are not next to each other: not replaced",
     "failed": "Replace failed"
   },
   "formatBar": {
-    "toggle": "Formatting bar",
+    "toggle": "Show / hide the ribbon",
     "title": "Formatting",
     "bold": "Bold",
     "italic": "Italic",
@@ -155,19 +194,277 @@
     "clearAll": "Clear all formatting",
     "partlyFormatted": "Some of the text (links, tables or other special content) was left unformatted.",
     "refused": "This formatting can't be applied here: {reason}",
+    "refusedTable": "The table can't be changed this way: {reason}",
+    "refusedInsertTable": "A table can't be inserted here: {reason}",
     "refusedReason": {
       "Field": "the selection is inside a field.",
       "TrackedChange": "the selection has a tracked deletion.",
       "Style": "the notebook has no such style.",
+      "StyleName": "the name is taken or is not a style name.",
+      "ChangedOutside": "the file changed on disk while it was being edited.",
+      "NotRectangle": "the cells do not make a full rectangle.",
+      "TooManyColumns": "there is no room for so many columns.",
       "Other": "the content there is not supported yet."
     }
   },
   "noteEditor": {
-    "title": "Footnote {number}",
-    "titleNew": "Footnote",
-    "placeholder": "The footnote's text",
-    "save": "Save",
+    "label": "Note"
+  },
+  "ribbon": {
+    "undo": "Undo (Ctrl+Z)",
+    "redo": "Redo (Ctrl+Y)",
+    "more": "More commands",
+    "title": "Ribbon",
+    "layout": {
+      "title": "Ribbon layout",
+      "classic": "Classic ribbon",
+      "single": "Single-line ribbon",
+      "show": "Show ribbon",
+      "always": "Always show",
+      "tabsOnly": "Show tabs only"
+    },
+    "tabs": {
+      "file": "File",
+      "home": "Home",
+      "insert": "Insert",
+      "layout": "Layout",
+      "references": "References",
+      "review": "Review",
+      "navigate": "Navigate",
+      "view": "View",
+      "more": "More"
+    }
+  },
+  "tableGroup": {
+    "title": "Table",
+    "insert": "Insert table",
+    "size": "{columns} x {rows} table",
+    "rowAbove": "Insert row above",
+    "rowBelow": "Insert row below",
+    "columnRight": "Insert column right",
+    "columnLeft": "Insert column left",
+    "merge": "Merge cells",
+    "split": "Split cell",
+    "splitSize": "Split into {columns} x {rows}",
+    "deleteRow": "Delete row",
+    "deleteColumn": "Delete column",
+    "delete": "Delete table"
+  },
+  "textGroup": {
+    "title": "Font, paragraph and notes"
+  },
+  "footnotesGroup": {
+    "title": "Footnotes",
+    "insertFootnote": "Insert Footnote",
+    "insertEndnote": "Insert Endnote",
+    "nextFootnote": "Next Footnote",
+    "nextMenu": "Next Footnote options",
+    "goTo": {
+      "nextFootnote": "Next Footnote",
+      "previousFootnote": "Previous Footnote",
+      "nextEndnote": "Next Endnote",
+      "previousEndnote": "Previous Endnote"
+    },
+    "showNotes": "Show Notes",
+    "location": "Location",
+    "footnotes": "Footnotes",
+    "endnotes": "Endnotes",
+    "positions": {
+      "pageBottom": "Bottom of page",
+      "beneathText": "Below text",
+      "sectEnd": "End of section",
+      "docEnd": "End of document"
+    },
+    "format": "Format",
+    "numberFormat": "Number format",
+    "startAt": "Start at",
+    "numbering": "Numbering",
+    "restart": {
+      "continuous": "Continuous",
+      "eachSect": "Restart each section",
+      "eachPage": "Restart each page"
+    },
+    "formats": {
+      "decimal": "1, 2, 3, ...",
+      "lowerLetter": "a, b, c, ...",
+      "upperLetter": "A, B, C, ...",
+      "lowerRoman": "i, ii, iii, ...",
+      "upperRoman": "I, II, III, ...",
+      "chicago": "*, †, ‡, §, ...",
+      "hebrew1": "א, ב, ג, ... יא, יב (gematria)",
+      "hebrew2": "א, ב, ג, ... ת, תא (letters)"
+    },
+    "applyTo": "Apply changes to: whole document",
+    "notChanged": "The note settings were not changed",
+    "noMore": "No more notes of this kind in that direction"
+  },
+  "editingGroup": {
+    "replace": "Replace"
+  },
+  "clipboard": {
+    "formatPainter": "Format Painter",
+    "formatPainterHint": "Format Painter: click to apply once, double-click to keep applying (Esc ends)",
+    "pasteOptions": "Paste options",
+    "keepSource": "Keep Source Formatting (K)",
+    "merge": "Merge Formatting (M)",
+    "textOnly": "Keep Text Only (T)",
+    "noFormatCopied": "Copy formatting first (Ctrl+Shift+C or the Format Painter)."
+  },
+  "font": {
+    "title": "Font",
+    "name": "Font",
+    "grow": "Grow font",
+    "shrink": "Shrink font",
+    "changeCase": "Change case",
+    "strike": "Strikethrough",
+    "subscript": "Subscript",
+    "superscript": "Superscript",
+    "underlineMenu": "Underline style",
+    "style": "Font style",
+    "styles": {
+      "regular": "Regular",
+      "italic": "Italic",
+      "bold": "Bold",
+      "boldItalic": "Bold italic"
+    },
+    "effects": "Effects",
+    "preview": "Preview",
+    "previewText": "Sample text",
+    "unchanged": "(unchanged)",
+    "ok": "OK",
     "cancel": "Cancel",
-    "hint": "Ctrl+Enter saves"
+    "case": {
+      "sentence": "Sentence case.",
+      "lower": "lowercase",
+      "upper": "UPPERCASE",
+      "title": "Capitalize Each Word",
+      "toggle": "tOGGLE cASE"
+    },
+    "underlineStyles": {
+      "single": "Single",
+      "double": "Double",
+      "thick": "Thick",
+      "dotted": "Dotted",
+      "dash": "Dashed",
+      "dotDash": "Dot dash",
+      "dotDotDash": "Dot dot dash",
+      "wave": "Wave",
+      "words": "Words only",
+      "none": "None"
+    }
+  },
+  "paragraphGroup": {
+    "lists": "Bullets and numbering",
+    "title": "Paragraph",
+    "bullets": "Bullets",
+    "bulletLibrary": "Bullet Library",
+    "numbering": "Numbering",
+    "numberLibrary": "Numbering Library",
+    "multilevelList": "Multilevel List",
+    "none": "None",
+    "decreaseIndent": "Decrease Indent",
+    "increaseIndent": "Increase Indent",
+    "sort": "Sort",
+    "sortAscending": "Sort A to Z",
+    "sortDescending": "Sort Z to A",
+    "showMarks": "Show/Hide ¶",
+    "align": {
+      "left": "Align Left",
+      "center": "Center",
+      "right": "Align Right",
+      "justify": "Justify"
+    },
+    "rtl": "Right-to-Left Text Direction",
+    "ltr": "Left-to-Right Text Direction",
+    "lineSpacing": "Line and Paragraph Spacing",
+    "lineOptions": "Line Spacing Options...",
+    "addSpaceBefore": "Add Space Before Paragraph",
+    "removeSpaceBefore": "Remove Space Before Paragraph",
+    "addSpaceAfter": "Add Space After Paragraph",
+    "removeSpaceAfter": "Remove Space After Paragraph",
+    "shading": "Shading",
+    "shadingColors": "Shading colors",
+    "noColor": "No Color",
+    "bordersMenu": "Borders",
+    "borders": {
+      "bottom": "Bottom Border",
+      "top": "Top Border",
+      "left": "Left Border",
+      "right": "Right Border",
+      "none": "No Border",
+      "all": "All Borders",
+      "outside": "Outside Borders",
+      "inside": "Inside Horizontal Border"
+    },
+    "numberFormats": {
+      "hebrew1": "Hebrew numerals",
+      "hebrew2": "Hebrew letters",
+      "decimal": "Numbers",
+      "upperRoman": "Roman numerals",
+      "upperLetter": "Capital letters",
+      "lowerLetter": "Small letters",
+      "lowerRoman": "Small Roman numerals"
+    },
+    "multilevel": {
+      "decimal": "1. / 1.1. / 1.1.1.",
+      "outline": "1) / a) / i)",
+      "hebrew": "Hebrew / 1. / i."
+    },
+    "dialog": {
+      "general": "General",
+      "alignment": "Alignment:",
+      "direction": "Direction:",
+      "indentation": "Indentation",
+      "beforeText": "Before text:",
+      "afterText": "After text:",
+      "special": "Special:",
+      "by": "By:",
+      "specials": {
+        "none": "(none)",
+        "firstLine": "First line",
+        "hanging": "Hanging"
+      },
+      "spacing": "Spacing",
+      "before": "Before:",
+      "after": "After:",
+      "lineSpacing": "Line spacing:",
+      "at": "At:",
+      "lines": {
+        "single": "Single",
+        "oneHalf": "1.5 lines",
+        "double": "Double",
+        "atLeast": "At least",
+        "exactly": "Exactly",
+        "multiple": "Multiple"
+      },
+      "cm": "cm",
+      "points": "pt"
+    }
+  },
+  "stylesGroup": {
+    "gallery": "Style gallery",
+    "more": "All styles",
+    "sample": "AaBbCc",
+    "create": "Create a style",
+    "createName": "Style name",
+    "createOk": "Create",
+    "update": "Update \"{name}\" to match the selection",
+    "rename": "Rename",
+    "renameOk": "Save",
+    "delete": "Delete style",
+    "renameRefused": "The name is taken or is not a style name.",
+    "notChanged": "This style cannot be changed.",
+    "createTaken": "A style already has this name.",
+    "createBad": "A name cannot have a comma, semicolon, backslash or curly brackets.",
+    "names": {
+      "normal": "Normal",
+      "heading": "Heading {level}",
+      "title": "Title",
+      "subtitle": "Subtitle",
+      "quote": "Quote",
+      "intenseQuote": "Intense Quote",
+      "listParagraph": "List Paragraph",
+      "noSpacing": "No Spacing"
+    }
   }
 }

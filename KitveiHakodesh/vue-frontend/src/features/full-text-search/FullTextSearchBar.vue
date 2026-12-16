@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t } from '@/i18n'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import { useAnimatedPlaceholder } from '@/composables/useAnimatedPlaceholder'
 import {
   IconSearch20Regular,
@@ -10,12 +10,16 @@ import {
   IconArrowSort20Regular,
   IconCheckmark20Regular,
   IconFolderSearch20Regular,
+  IconArrowMinimizeVertical20Regular,
+  IconArrowMaximizeVertical20Regular,
 } from '@iconify-prerendered/vue-fluent'
 import TopSearchBar from '@/components/TopSearchBar.vue'
 import InputSpinner from '@/components/InputSpinner.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import RecentSearchesDropdown from '@/components/common/RecentSearchesDropdown.vue'
 import { useDropdownClose } from '@/composables/useDropdownClose'
+import { useSettingsStore } from '@/stores/settingsStore'
+import { hasNativeChromeTabs } from '@/webview-host/bridge'
 import { useRecentSearches } from '@/composables/useRecentSearches'
 import { atPartAtCaret, useAtBookSuggestions } from './useAtBookSuggestions'
 import type { FullTextSearchSortOrder } from './fullTextSearchTypes'
@@ -75,6 +79,12 @@ const emit = defineEmits<{
   /** Make this order the index's: the index is rebuilt in it. */
   setDefaultSortOrder: [IndexBookOrder]
 }>()
+
+/** Results show only their headers (every search page shares it); each row can still be flipped on its own. */
+const settingsStore = useSettingsStore()
+
+/** The tab icon's cut-out mask id (unique per bar). */
+const tabMaskId = `tab-plus-cut-${useId()}`
 
 const filterBtnRef = ref<HTMLElement | null>(null)
 const optionsBtnRef = ref<HTMLElement | null>(null)
@@ -270,6 +280,42 @@ defineExpose({ focus: recents.focus, filterBtnRef, optionsBtnRef })
       >
         <IconOptions20Regular />
       </button>
+      <button
+        class="bar-btn"
+        type="button"
+        :class="{ 'filter-active': settingsStore.searchHeadersOnly }"
+        :title="settingsStore.searchHeadersOnly ? $t('fullTextSearch.bar.showFull') : $t('fullTextSearch.bar.headersOnly')"
+        @click.stop="settingsStore.searchHeadersOnly = !settingsStore.searchHeadersOnly"
+      >
+        <IconArrowMaximizeVertical20Regular v-if="settingsStore.searchHeadersOnly" />
+        <IconArrowMinimizeVertical20Regular v-else />
+      </button>
+      <!-- Where a plain click on a result opens (Ctrl/middle-click: the other); only the desktop app has tabs. -->
+      <button
+        v-if="hasNativeChromeTabs"
+        class="bar-btn"
+        type="button"
+        :title="settingsStore.searchOpenInNewTab ? $t('fullTextSearch.bar.opensNewTab') : $t('fullTextSearch.bar.opensCurrentTab')"
+        @click.stop="settingsStore.searchOpenInNewTab = !settingsStore.searchOpenInNewTab"
+      >
+        <!-- Fluent's TabDesktop; in new-tab mode it gets TabAdd's circled plus at its bottom-right, cut out of the tab as TabAdd draws it. -->
+        <svg viewBox="0 0 20 20" width="1em" height="1em" aria-hidden="true">
+          <mask :id="tabMaskId">
+            <rect width="20" height="20" fill="white" />
+            <circle cx="14.5" cy="14.5" r="5.5" fill="black" />
+          </mask>
+          <path
+            fill="currentColor"
+            :mask="settingsStore.searchOpenInNewTab ? `url(#${tabMaskId})` : undefined"
+            d="M2.997 5.5a2.5 2.5 0 0 1 2.5-2.5h9a2.5 2.5 0 0 1 2.5 2.5v9a2.5 2.5 0 0 1-2.5 2.5h-9a2.5 2.5 0 0 1-2.5-2.5zm13 .5v-.5a1.5 1.5 0 0 0-1.5-1.5h-5.5v1.5a.5.5 0 0 0 .5.5zm-8-2h-2.5a1.5 1.5 0 0 0-1.5 1.5v9a1.5 1.5 0 0 0 1.5 1.5h9a1.5 1.5 0 0 0 1.5-1.5V7h-6.5a1.5 1.5 0 0 1-1.5-1.5z"
+          />
+          <path
+            v-if="settingsStore.searchOpenInNewTab"
+            fill="currentColor"
+            d="M19 14.5a4.5 4.5 0 1 1-9 0a4.5 4.5 0 0 1 9 0m-4-2a.5.5 0 0 0-1 0V14h-1.5a.5.5 0 0 0 0 1H14v1.5a.5.5 0 0 0 1 0V15h1.5a.5.5 0 0 0 0-1H15z"
+          />
+        </svg>
+      </button>
     </template>
     <div class="query-field">
       <input
@@ -290,8 +336,6 @@ defineExpose({ focus: recents.focus, filterBtnRef, optionsBtnRef })
         @search="onNativeSearch"
       />
     </div>
-    <!-- A running search shows in the field, like the address bar's - not in the content. -->
-    <InputSpinner :active="isSearching" />
 
     <RecentSearchesDropdown :controller="recents" />
     <RecentSearchesDropdown v-if="suggestAtBooks" :controller="atBooks" :title="$t('fullTextSearch.bar.atBookSuggestions')" :typed="atBooks.typed.value" />
@@ -357,21 +401,60 @@ defineExpose({ focus: recents.focus, filterBtnRef, optionsBtnRef })
       >
         <IconFolderSearch20Regular />
       </button>
+      <!-- A running search shows as a ring with a small cancel X inside, in place of the search icon. -->
       <button
-        class="bar-btn"
+        class="bar-btn search-btn"
+        :class="{ searching: isSearching }"
         type="button"
         :disabled="disabled || (!isSearching && !localQuery.trim())"
         :title="isSearching ? $t('fullTextSearch.bar.cancelSearch') : $t('fullTextSearch.bar.search')"
         @click="isSearching ? $emit('cancel') : handleSearch()"
       >
-        <IconDismiss20Regular v-if="isSearching" />
-        <IconSearch20Regular v-else />
+        <IconSearch20Regular class="search-idle" />
+        <template v-if="isSearching">
+          <InputSpinner class="search-ring" />
+          <IconDismiss20Regular class="search-cancel" />
+        </template>
       </button>
     </template>
   </TopSearchBar>
 </template>
 
 <style scoped>
+/* While searching the icons stack in one cell: the search icon stays until the ring fades in
+   (its 250 ms delay), so a fast search never leaves the button blank. Hover shows cancel. */
+.search-btn.searching {
+  display: grid;
+  place-items: center;
+}
+.search-btn.searching > * {
+  grid-area: 1 / 1;
+}
+.search-btn .search-ring {
+  margin: 0;
+  width: 18px;
+  height: 18px;
+}
+/* The X inside the ring fades in with it (same 250 ms delay), so a fast search never flashes. */
+.search-btn .search-cancel {
+  width: 10px;
+  height: 10px;
+  opacity: 0;
+  animation: search-cancel-show 0s linear 250ms forwards;
+}
+@keyframes search-cancel-show {
+  to {
+    opacity: 1;
+  }
+}
+.search-btn.searching .search-idle {
+  animation: search-idle-hide 0s linear 250ms forwards;
+}
+@keyframes search-idle-hide {
+  to {
+    visibility: hidden;
+  }
+}
 .query-field {
   position: relative;
   display: flex;

@@ -4,6 +4,8 @@ if (import.meta.env.DEV) forwardConsoleToFile()
 import { createApp } from 'vue'
 import { installUnsavedQuitGuard } from './webview-host/unsavedQuitGuard'
 import { installPdfSaveJournalNotice } from './webview-host/pdfSaveJournalNotice'
+import { installTaskbarJumpList } from './features/home/taskbarJumpList'
+import { isVstoEnvironment } from './webview-host/bridge'
 import { VueWindowedScroller } from 'vue-windowed-scroller'
 import { createPinia } from 'pinia'
 import App from './App.vue'
@@ -26,6 +28,7 @@ import { useLocalFileStore } from './stores/localFileStore'
 import { useHostSearchStore } from './stores/hostSearchStore'
 import { checkAndExecPendingReset } from './features/settings/appResetState'
 import { checkAndExecPendingDbSwitchCleanup } from './webview-host/dbSwitchCleanup'
+import { followWipesInOtherPages } from './webview-host/wipesInOtherPages'
 import { installBrowserPersistenceFlush, installHostPersistenceFlush } from './webview-host/persistenceFlush'
 import { whenStartupContentDrawn } from './webview-host/serviceIdle'
 import { installTabMoveHost, markLocalFileRestoreReady } from './webview-host/tabMove'
@@ -33,6 +36,7 @@ import { onDetachedWindowOpened, onNextHostFrame } from './composables/detachedW
 import { hostDiagLog } from './webview-host/hostDiagLog'
 import { registerFileStreamWorker } from './webview-host/fileStreamWorker'
 import { installErrorConsole, installVueErrorConsole } from './utils/errorLog'
+import { installAppZoomGestures } from './utils/appZoomGestures'
 
 // Startup stages for the speed rig (e2e-hosted/speed-audit.mjs): the bundle has run up to here.
 performance.mark('kh:main')
@@ -42,6 +46,10 @@ performance.mark('kh:main')
 installErrorConsole(window)
 onDetachedWindowOpened(installErrorConsole)
 
+// Zoom gestures no view handled zoom the whole app (the settings page's zoom), never the browser's own (a plain browser: its own).
+installAppZoomGestures(window)
+onDetachedWindowOpened(installAppZoomGestures)
+
 // Synchronous localStorage check — zero cost on normal boots.
 // Only opens IDB if a reset was scheduled (rare safety net).
 await checkAndExecPendingReset()
@@ -50,6 +58,9 @@ await checkAndExecPendingReset()
 // stay above the store init below: it finishes the wipe in place, so the stores then
 // read the cleaned state on this boot rather than needing another reload.
 await checkAndExecPendingDbSwitchCleanup()
+
+// A reset or library switch done in the other page (Word pane / desktop app): stop saving, then start clean.
+followWipesInOtherPages()
 
 // Before any store or view exists: hide / reload / close flush every pending
 // persistence write from here, position captures first (persistenceFlush.ts).
@@ -135,6 +146,8 @@ if (hasHostBridge) {
   installTabMoveHost()
   installUnsavedQuitGuard()
   installPdfSaveJournalNotice()
+  // The home page history in the taskbar button's menu (the host ignores it outside the desktop app).
+  if (!isVstoEnvironment) installTaskbarJumpList()
   // A same-origin address for opened PDFs, so the page can print them through a frame (public/khs-file-sw.js).
   registerFileStreamWorker()
   // The page host's window is hidden; whether its document counts as visible (frames, transitions) is worth a line in the log.

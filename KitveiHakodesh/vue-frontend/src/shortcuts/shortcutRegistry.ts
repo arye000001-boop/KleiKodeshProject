@@ -158,11 +158,52 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   { id: 'doc.format.normal', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Alt+Digit0', 'Ctrl+Shift+KeyN'], label: L + 'formatNormal' },
   // Word's Ctrl+Space: the selection's direct character formatting removed (a caret: what is typed next comes plain)
   { id: 'doc.clearFormatting', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Space'], label: L + 'clearCharacterFormatting' },
-  // Find / replace in the notebook (useFastDocViewFindReplace): over the reader's Ctrl+F, and over the app bar's Ctrl+H while editing.
+  // Home > Font and paragraph (ribbon/groups/TextGroup.vue), Word's keys: grow / shrink font, change case (Shift+F3 cycles), sub / superscript, Font dialog
+  { id: 'doc.format.growFont', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+Period'], label: L + 'growFont' },
+  { id: 'doc.format.shrinkFont', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+Comma'], label: L + 'shrinkFont' },
+  { id: 'doc.format.changeCase', group: 'textEditing', scope: 'docEditing', defaults: ['Shift+F3'], label: L + 'changeCase' },
+  { id: 'doc.format.subscript', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Equal'], label: L + 'subscript' },
+  { id: 'doc.format.superscript', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+Equal'], label: L + 'superscript' },
+  { id: 'doc.format.fontDialog', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyD'], label: L + 'fontDialog' },
+  // Find / replace in the notebook (useVsCodeFind): over the reader's Ctrl+F, and over the app bar's Ctrl+H while editing.
   { id: 'doc.find', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyF'], label: L + 'findInNotebook' },
   { id: 'doc.replace', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyH'], label: L + 'replaceInNotebook' },
-  // Insert footnote at the caret, Word's key (FastDocViewPage: the note editor opens on the new note).
+  // VS Code's find keys. All but F3 / Ctrl+F3 only while the find bar shows: then Shift+F3 is "previous" (else Word's change case), Ctrl+Shift+1 "replace" (else the dictionary)
+  { id: 'doc.find.next', group: 'textEditing', scope: 'docEditing', defaults: ['F3'], label: L + 'findNextMatch' },
+  { id: 'doc.find.previous', group: 'textEditing', scope: 'docEditing', defaults: ['Shift+F3'], label: L + 'findPreviousMatch' },
+  { id: 'doc.find.nextSelection', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+F3'], label: L + 'findNextSelection' },
+  { id: 'doc.find.previousSelection', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+F3'], label: L + 'findPreviousSelection' },
+  { id: 'doc.find.matchCase', group: 'textEditing', scope: 'docEditing', defaults: ['Alt+KeyC'], label: L + 'findMatchCase' },
+  { id: 'doc.find.wholeWord', group: 'textEditing', scope: 'docEditing', defaults: ['Alt+KeyW'], label: L + 'findWholeWord' },
+  { id: 'doc.find.regex', group: 'textEditing', scope: 'docEditing', defaults: ['Alt+KeyR'], label: L + 'findRegex' },
+  { id: 'doc.find.inSelection', group: 'textEditing', scope: 'docEditing', defaults: ['Alt+KeyL'], label: L + 'findInSelection' },
+  { id: 'doc.find.preserveCase', group: 'textEditing', scope: 'docEditing', defaults: ['Alt+KeyP'], label: L + 'replacePreserveCase' },
+  { id: 'doc.find.replaceOne', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+Digit1'], label: L + 'replaceOneMatch' },
+  { id: 'doc.find.replaceAll', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Alt+Enter'], label: L + 'replaceAllMatches' },
+  // More > Clipboard (useFastDocViewClipboard): cut / copy / paste are the browser's events, intercepted (the page never
+  // pastes by itself); paste options = VS Code's editor.changePasteType (Ctrl+.) - a lone Ctrl after a paste opens them too, as Word
+  { id: 'doc.cut', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyX', 'Shift+Delete'], label: L + 'clipboardCut', fixed: true },
+  { id: 'doc.copy', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyC', 'Ctrl+Insert'], label: L + 'clipboardCopy', fixed: true },
+  { id: 'doc.paste', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyV', 'Shift+Insert'], label: L + 'clipboardPaste', fixed: true },
+  { id: 'doc.pasteOptions', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Period'], label: L + 'pasteOptions' },
+  // Word's Format Painter keys: copy the formatting at the selection / apply it to the selection
+  { id: 'doc.copyFormat', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+KeyC'], label: L + 'copyFormatting' },
+  { id: 'doc.pasteFormat', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+KeyV'], label: L + 'pasteFormatting' },
+  // Insert footnote at the caret, Word's key (FastDocViewPage: the typing goes on in the new note).
   { id: 'doc.insertFootnote', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Alt+KeyF'], label: L + 'insertFootnote' },
+  // Insert endnote at the caret, Word's key (typed in the same way).
+  { id: 'doc.insertEndnote', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Alt+KeyD'], label: L + 'insertEndnote' },
+  // The paragraph controls (useFastDocViewParagraph), Word's keys: alignment (visual, as Word's buttons), indent, show / hide marks
+  { id: 'doc.para.alignLeft', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyL'], label: L + 'paraAlignLeft' },
+  { id: 'doc.para.alignCenter', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyE'], label: L + 'paraAlignCenter' },
+  { id: 'doc.para.alignRight', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyR'], label: L + 'paraAlignRight' },
+  { id: 'doc.para.justify', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyJ'], label: L + 'paraJustify' },
+  { id: 'doc.para.indent', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+KeyM'], label: L + 'paraIndent' },
+  { id: 'doc.para.outdent', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+KeyM'], label: L + 'paraOutdent' },
+  { id: 'doc.para.showMarks', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+Shift+Digit8'], label: L + 'paraShowMarks' },
+  // paragraph direction: Ctrl with one Shift key, released (Word's) - a modifier alone, so fixed (matched in useFastDocViewParagraph)
+  { id: 'doc.para.rtl', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+ShiftRight'], label: L + 'paraRtl', fixed: true },
+  { id: 'doc.para.ltr', group: 'textEditing', scope: 'docEditing', defaults: ['Ctrl+ShiftLeft'], label: L + 'paraLtr', fixed: true },
 
   // ── PDF files: PDF.js's own keys plus the app's copy keys (usePdfReaderShortcuts) - fixed ──
   { id: 'pdf.find', group: 'pdf', scope: 'pdfView', defaults: ['Ctrl+KeyF'], label: L + 'searchInDocument', fixed: true },

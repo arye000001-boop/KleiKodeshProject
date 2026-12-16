@@ -21,8 +21,8 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint, InvalidateRect, ScreenToClient, SelectObject, SetLayout, DC_LAYOUT,
-    PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint, InvalidateRect, ScreenToClient, SelectObject, SetLayout,
+    DC_LAYOUT, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -93,12 +93,18 @@ pub enum Act {
     AddinCancel,
     WhatsNewBack,
     CloseApps(bool),
+    /// The missing Visual C++ runtime: download it, or go on.
+    VcRuntime(bool),
     Launch(usize),
     Quit,
     BackToManage,
     Change,
     Repair,
     Remove,
+    /// Failure screen: runs the last request again.
+    Retry,
+    /// Failure screen: opens the setup log.
+    OpenLog,
     /// A scroll bar (by scroll view id): dragging its thumb.
     ScrollBar(usize),
 }
@@ -185,10 +191,13 @@ pub struct App {
     pub progress_title: String,
     pub step_text: String,
     pub apps_to_close: String,
+    pub vc_runtime_missing: bool,
     pub notes: Vec<(LineKind, String)>,
     pub has_notes: bool,
     pub whats_new_back: Page,
     pub failed: bool,
+    /// The last run (its action, and whether it started from the Manage screen), for Try again.
+    pub last_run: Option<(Action, bool)>,
     pub back_to_manage: bool,
     pub done_title: String,
     pub done_text: String,
@@ -602,7 +611,7 @@ fn app_act(app: &mut App, a: Act) {
             app.set_page(app.addin_options_back);
         }
         Act::WhatsNewBack => app.set_page(app.whats_new_back),
-        Act::CloseApps(ok) => {
+        Act::CloseApps(ok) | Act::VcRuntime(ok) => {
             if let Some(tx) = app.answer.lock().unwrap().take() {
                 let _ = tx.send(ok);
             }
@@ -616,6 +625,16 @@ fn app_act(app: &mut App, a: Act) {
             let _ = DestroyWindow(app.hwnd);
         },
         Act::BackToManage => app.set_page(Page::Manage),
+        Act::Retry => {
+            // The selections are still in the state: the same request is built again.
+            if let Some((action, _)) = app.last_run {
+                start_engine(app, action);
+            }
+        }
+        Act::OpenLog => {
+            let log = app.ctx.layout.install_dir.join(crate::layout::LOG_FILE);
+            shell_open(&log.to_string_lossy(), "");
+        }
         Act::ScrollBar(_) => {}
     }
     app.invalidate();
@@ -656,9 +675,15 @@ fn start_engine(app: &mut App, action: Action) {
         }
     };
     let files_restored = ctx.payload.is_some();
-    let from_manage = app.page == Page::Manage;
+    // Try again keeps where the first run started from.
+    let from_manage = match (app.page, app.last_run) {
+        (Page::Done, Some((_, from_manage))) => from_manage,
+        (page, _) => page == Page::Manage,
+    };
+    app.last_run = Some((action, from_manage));
     app.confirm_uninstall = false;
     app.apps_to_close.clear();
+    app.vc_runtime_missing = false;
     app.progress = 0.0;
     app.bar = 0.0;
     app.step_text.clear();
@@ -814,6 +839,24 @@ impl install::Reporter for UiReporter {
         });
         ok
     }
+
+    fn offer_vc_runtime(&self) -> bool {
+        let (tx, rx) = mpsc::channel();
+        *self.answer.lock().unwrap() = Some(tx);
+        self.post(|app| {
+            app.vc_runtime_missing = true;
+            app.invalidate();
+        });
+        let download = rx.recv().unwrap_or(false);
+        // After "download" the question stays up, for when the runtime's own setup is done.
+        if !download {
+            self.post(|app| {
+                app.vc_runtime_missing = false;
+                app.invalidate();
+            });
+        }
+        download
+    }
 }
 
 // ── --shot: every screen in each look ──────────────────────────────────────────────────────
@@ -854,9 +897,11 @@ fn shot_scene(app: &mut App, scene: &str, english: bool, dark: bool) {
     app.progress_title = progress_title(Action::Apply, false).get(english).into();
     app.step_text = Text::new("מעתיק קבצים", "Copying files").get(english).into();
     app.apps_to_close = if scene == "progress-close" { RunningApp::Word.name().get(english).into() } else { String::new() };
+    app.vc_runtime_missing = scene == "progress-runtime";
     let failed = scene == "done-failed";
     app.failed = failed;
     app.back_to_manage = false;
+    app.last_run = failed.then_some((Action::Apply, false));
     app.launchables = if failed { vec![] } else { app.products.iter().cloned().chain(std::iter::once(calendar_row(english))).collect() };
     let (title, text) = if failed {
         (Text::new("ההתקנה לא הושלמה", "Setup did not finish"), Text::new("העתקת הקבצים נכשלה.", "Copying the files failed."))
@@ -872,7 +917,7 @@ fn shot_scene(app: &mut App, scene: &str, english: bool, dark: bool) {
         "options" => Page::Options,
         "addin-options" => Page::AddinOptions,
         "whats-new" => Page::WhatsNew,
-        "progress" | "progress-close" => Page::Progress,
+        "progress" | "progress-close" | "progress-runtime" => Page::Progress,
         "done" | "done-failed" => Page::Done,
         "manage" | "manage-remove" => Page::Manage,
         _ => Page::Welcome,
@@ -1072,12 +1117,15 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                                     | Act::AddinCancel
                                     | Act::WhatsNewBack
                                     | Act::CloseApps(_)
+                                    | Act::VcRuntime(_)
                                     | Act::Quit
                                     | Act::BackToManage
                                     | Act::Change
                                     | Act::Repair
                                     | Act::Remove
                                     | Act::WhatsNew(_)
+                                    | Act::Retry
+                                    | Act::OpenLog
                             );
                             if wp.0 == VK_SPACE || !checkbox {
                                 act(a);
@@ -1239,7 +1287,8 @@ pub fn run(mut ctx: Context, english: bool) -> Result<(), String> {
             kitvei_selected: false,
             kitvei_installed: false,
             delete_kitvei_files: true,
-            calendar_selected: fresh || calendar_installed,
+            // Opt-in: the standalone calendar comes only when the user ticks it.
+            calendar_selected: calendar_installed,
             calendar_installed,
             apps_selected: false,
             addin_selected: false,
@@ -1266,10 +1315,12 @@ pub fn run(mut ctx: Context, english: bool) -> Result<(), String> {
             progress_title: String::new(),
             step_text: String::new(),
             apps_to_close: String::new(),
+            vc_runtime_missing: false,
             notes: Vec::new(),
             has_notes: crate::release_notes::any(),
             whats_new_back: Page::Welcome,
             failed: false,
+            last_run: None,
             back_to_manage: false,
             done_title: String::new(),
             done_text: String::new(),

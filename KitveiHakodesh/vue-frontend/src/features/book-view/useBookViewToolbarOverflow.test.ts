@@ -31,13 +31,13 @@ function widthsOf(keys: readonly ToolbarOverflowKey[]) {
 describe('collapse order', () => {
   it('is the order the product fixed, worst-first', () => {
     expect(ALL).toEqual([
-      'hebrewbooks-editions',
       'versions',
       'word-link-markers',
       'book-info',
       'export-to-word',
+      'print',
       'read-aloud',
-      'scanned-pdf',
+      'hebrewbooks-editions',
       'related-books',
       'clean-text',
       'font-settings',
@@ -59,14 +59,18 @@ describe('collapse order', () => {
 })
 
 describe('widthOf', () => {
-  const PAIRS: ToolbarOverflowKey[] = ['zoom', 'side-commentaries', 'line-step', 'section-jump']
+  // as TOOLBAR_ITEMS draws them: the pairs two buttons, zoom its two buttons and the 53px percentage box, the page box 78px
+  const WIDE: Partial<Record<ToolbarOverflowKey, number>> = {
+    'side-commentaries': 2, 'line-step': 2, 'section-jump': 2, 'pages-paper': 2,
+    'zoom': 2 + 53 / BUTTON, 'page-box': 78 / BUTTON,
+  }
 
-  it('charges each pair for both buttons', () => {
-    for (const key of PAIRS) expect(widthOf(key)).toBe(2)
+  it('charges each wide control its drawn width', () => {
+    for (const [key, width] of Object.entries(WIDE)) expect(widthOf(key as ToolbarOverflowKey)).toBeCloseTo(width!, 6)
   })
 
   it('charges every other control one button', () => {
-    for (const key of ALL.filter((k) => !PAIRS.includes(k))) expect(widthOf(key)).toBe(1)
+    for (const key of ALL.filter((k) => !(k in WIDE))) expect(widthOf(key)).toBe(1)
   })
 })
 
@@ -93,34 +97,34 @@ describe('keysToCollapse', () => {
   // control went with it.
   it('collapses exactly one control when the toolbar is one button short', () => {
     const room = roomForEverything(PINNED) - BUTTON
-    expect(keysToCollapse(room, PINNED, ALL)).toEqual(['hebrewbooks-editions'])
+    expect(keysToCollapse(room, PINNED, ALL)).toEqual(['versions'])
   })
 
   it('collapses one control for a toolbar barely short of fitting', () => {
     const room = roomForEverything(PINNED) - 1
-    expect(keysToCollapse(room, PINNED, ALL)).toEqual(['hebrewbooks-editions'])
+    expect(keysToCollapse(room, PINNED, ALL)).toEqual(['versions'])
   })
 
   it('takes the next control only when one is no longer enough', () => {
     const room = roomForEverything(PINNED) - 2 * BUTTON
-    expect(keysToCollapse(room, PINNED, ALL)).toEqual(['hebrewbooks-editions', 'versions'])
+    expect(keysToCollapse(room, PINNED, ALL)).toEqual(['versions', 'word-link-markers'])
   })
 
   it('adds one control per button of deficit', () => {
     const full = roomForEverything(PINNED)
     expect(keysToCollapse(full - 3 * BUTTON, PINNED, ALL)).toEqual([
-      'hebrewbooks-editions',
       'versions',
       'word-link-markers',
+      'book-info',
     ])
   })
 
-  it('counts zoom as the two buttons it is', () => {
-    // Editions, versions, export and read aloud free one each, and zoom's two clear the rest.
-    // Were zoom counted as one, the toolbar would still be a button over.
-    const present: ToolbarOverflowKey[] = ['hebrewbooks-editions', 'versions', 'export-to-word', 'read-aloud', 'zoom']
+  it('counts zoom as its whole width (two buttons and the percentage box)', () => {
+    // Versions, export and read aloud free one each; zoom's ~3.9 buttons clear the other three, so the editions list stays.
+    // Were zoom counted as one, the editions list would have to go too.
+    const present: ToolbarOverflowKey[] = ['versions', 'export-to-word', 'read-aloud', 'hebrewbooks-editions', 'zoom']
     const room = (PINNED + widthsOf(present)) * BUTTON - 6 * BUTTON
-    expect(keysToCollapse(room, PINNED, present)).toEqual(present)
+    expect(keysToCollapse(room, PINNED, present)).toEqual(['versions', 'export-to-word', 'read-aloud', 'zoom'])
   })
 
   it('holds a collapsed control collapsed until there is real room again', () => {
@@ -128,21 +132,21 @@ describe('keysToCollapse', () => {
     // until the surplus clears the hysteresis margin, so a pane parked on the boundary does
     // not flip it in and out.
     const barelyBack = roomForEverything(PINNED)
-    expect(keysToCollapse(barelyBack, PINNED, ALL, ['hebrewbooks-editions'])).toEqual([
-      'hebrewbooks-editions',
+    expect(keysToCollapse(barelyBack, PINNED, ALL, ['versions'])).toEqual([
+      'versions',
     ])
   })
 
   it('lets a collapsed control back once the room clears the margin', () => {
     const clearlyBack = roomForEverything(PINNED) + BUTTON
-    expect(keysToCollapse(clearlyBack, PINNED, ALL, ['hebrewbooks-editions'])).toEqual([])
+    expect(keysToCollapse(clearlyBack, PINNED, ALL, ['versions'])).toEqual([])
   })
 
   it('collapses without delay in the other direction', () => {
     // Only coming back is damped. A control that no longer fits goes now - a button left
     // overflowing the pane for a few pixels of resize would be the bug, not the fix.
     const short = roomForEverything(PINNED) - BUTTON
-    expect(keysToCollapse(short, PINNED, ALL, [])).toEqual(['hebrewbooks-editions'])
+    expect(keysToCollapse(short, PINNED, ALL, [])).toEqual(['versions'])
   })
 
   it('never collapses more than what is present', () => {
@@ -153,8 +157,8 @@ describe('keysToCollapse', () => {
   it('leaves a book without the read-aloud control unaffected by its absence', () => {
     // A system without speech renders no read-aloud button, so the control after it in the
     // order is the second concession rather than the third.
-    const present: ToolbarOverflowKey[] = ['hebrewbooks-editions', 'export-to-word', 'zoom']
+    const present: ToolbarOverflowKey[] = ['versions', 'export-to-word', 'zoom']
     const room = (PINNED + widthsOf(present)) * BUTTON - 2 * BUTTON
-    expect(keysToCollapse(room, PINNED, present)).toEqual(['hebrewbooks-editions', 'export-to-word'])
+    expect(keysToCollapse(room, PINNED, present)).toEqual(['versions', 'export-to-word'])
   })
 })

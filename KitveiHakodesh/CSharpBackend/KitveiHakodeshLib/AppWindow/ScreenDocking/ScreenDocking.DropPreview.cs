@@ -18,6 +18,7 @@ namespace KitveiHakodeshLib.AppWindow
             if (_dropPreview == null || _dropPreview.IsDisposed) _dropPreview = new DropZonePreview();
             if (_dropPreview.Bounds != bounds) _dropPreview.Bounds = bounds;
             if (!_dropPreview.Visible) _dropPreview.Show();
+            RaiseDockGuide();
         }
 
         private static void HideDropPreview()
@@ -33,7 +34,6 @@ namespace KitveiHakodeshLib.AppWindow
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
-                TopMost = true;
                 BackColor = AccentColor;
                 Opacity = 0.28;
             }
@@ -45,7 +45,7 @@ namespace KitveiHakodeshLib.AppWindow
                 get
                 {
                     CreateParams cp = base.CreateParams;
-                    cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                    cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
                     return cp;
                 }
             }

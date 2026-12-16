@@ -33,7 +33,15 @@ public sealed class LocateDocumentsArgs
     public string? Sort { get; set; }
 }
 
-/// <summary>Args for <c>openLocalFile</c> (a local file path to authorize for serving) and <c>cancelLocalFileConversion</c>.</summary>
+/// <summary>Args for <c>convertFileToDocx</c>: the file, and the .docx to write.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class ConvertFileToDocxArgs
+{
+    public string? FilePath { get; set; }
+    public string? TargetPath { get; set; }
+}
+
+/// <summary>Args for <c>openLocalFile</c> (a local file path to authorize for serving), <c>cancelLocalFileConversion</c> and <c>localFileConversionProgress</c>.</summary>
 [MessagePack.MessagePackObject(keyAsPropertyName: true)]
 public sealed class OpenLocalFileArgs
 {
@@ -104,6 +112,8 @@ public sealed class ListLocalFolderResult
     /// <summary>Hebrew names parallel to Folders / Files ("" = show the name): Torat Emet folders (Core ToratEmetNames).</summary>
     public List<string> FolderTitles { get; set; } = [];
     public List<string> FileTitles { get; set; } = [];
+    /// <summary>Last modified times parallel to Files, Unix milliseconds.</summary>
+    public List<long> FileDates { get; set; } = [];
     public string? Error { get; set; }
 }
 
@@ -131,6 +141,15 @@ public sealed class ExcludedFoldersResult
 public sealed class OpenInDefaultAppArgs
 {
     public string? FilePath { get; set; }
+}
+
+/// <summary>Args for <c>deleteNotebookFile</c>: the notebook's .docx under the notebooks folder, to the Recycle Bin or for good.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class DeleteNotebookFileArgs
+{
+    public string? Folder { get; set; }
+    public string? FilePath { get; set; }
+    public bool Permanent { get; set; }
 }
 
 /// <summary>Result of the simple desktop and file ops (open in default app, reveal in folder,
@@ -438,6 +457,24 @@ public sealed class HebrewBooksEditionsResult
     public bool TalmudPdfDownloadable { get; set; }
 }
 
+/// <summary>Args for <c>getScannedEditionTextBooks</c>: the PDF shown, by its HebrewBooks id or its path on disk.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class ScannedEditionTextBooksArgs
+{
+    public string? HbId { get; set; }
+    public string? FilePath { get; set; }
+    /// <summary>The titles the PDF's name may stand for, best first: tried only when no edition record names its book.</summary>
+    public List<string>? Names { get; set; }
+}
+
+/// <summary>Result of <c>getScannedEditionTextBooks</c>: the text books the PDF is an edition of, else the one
+/// of its name; empty when none.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class ScannedEditionTextBooksResult
+{
+    public List<global::KitveiHakodesh.Core.HebrewBooks.ScannedEditionTextBook> Books { get; set; } = new();
+}
+
 /// <summary>Args for <c>listUserEditions</c>.</summary>
 [MessagePack.MessagePackObject(keyAsPropertyName: true)]
 public sealed class ListUserEditionsArgs
@@ -528,6 +565,14 @@ public sealed class HbProgressResult
     public bool Active { get; set; }
     public long Received { get; set; }
     public long Total { get; set; }
+}
+
+/// <summary>Result of <c>localFileConversionProgress</c>: 1 starting Word, 2 opening the document,
+/// 3 preparing it (the desktop app only), 4 writing the PDF; 0 = no conversion runs.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class ConversionProgressResult
+{
+    public int Stage { get; set; }
 }
 
 /// <summary>Args for <c>displayLocalPaths</c>: the paths and, parallel, whether each is a folder.</summary>
@@ -661,6 +706,29 @@ public sealed class UserSpaceRootArg
 {
     public int? CategoryId { get; set; }
     public string? Folder { get; set; }
+    /// <summary>A folder kept by its drive's identity (not the system drive): found whatever letter the drive has now.</summary>
+    public global::KitveiHakodesh.Core.LocalFiles.LocalVolumeFolder? Volume { get; set; }
+}
+
+/// <summary>Args for <c>setUserSpaceVolumeFolders</c> / <c>resolveUserSpaceVolumeFolders</c>: user-space folders kept by drive identity.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class UserSpaceVolumeFoldersArgs
+{
+    public List<global::KitveiHakodesh.Core.LocalFiles.LocalVolumeFolder>? Folders { get; set; }
+}
+
+/// <summary>Result of <c>resolveUserSpaceVolumeFolders</c>: each folder under its drive's current letter, "" while not connected.</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class UserSpaceVolumeFoldersResult
+{
+    public List<string> Paths { get; set; } = new();
+}
+
+/// <summary>A frame of <c>userSpaceVolumesStream</c>: the volumes changed (a drive plugged in, pulled or given another letter).</summary>
+[MessagePack.MessagePackObject(keyAsPropertyName: true)]
+public sealed class UserSpaceVolumesChangedFrame
+{
+    public long Version { get; set; }
 }
 
 /// <summary>Generic single-string result (e.g. <c>getHbLocalFolder</c>).</summary>

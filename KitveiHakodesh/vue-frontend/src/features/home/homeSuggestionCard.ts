@@ -18,9 +18,13 @@ export interface HomeSuggestionCard {
   icon: Component
   color?: string
   open: (openInNewTab: boolean) => void
+  /** Buttons of the card's own beside pin/remove (a computer file: copy path, show in Explorer, open in its program). */
+  extraActions?: { key: string; title: string; icon: Component; run: () => void }[]
   /** A remove-only action (no pin), e.g. a UserSpace root. Called at once, no exit
    *  animation: the caller may still ask to confirm. */
   remove?: () => void
+  /** The remove action's tooltip when it is not the generic "remove" (e.g. "Remove from the user space"). */
+  removeTitle?: string
   /** A drag handle beside remove (UserSpace roots): its tooltip and its drag events. */
   move?: { title: string; events: Record<string, (e: never) => void> }
   /** Present only on history cards — they can be pinned and removed. */

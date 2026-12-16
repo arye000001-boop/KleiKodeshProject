@@ -32,10 +32,13 @@ namespace KitveiHakodesh.Core.SeforimDb
         {
             "SOURCE" => "SOURCE",
             "TARGUM" => "TARGUM",
-            "COMMENTARY" or "SUPER_COMMENTARY" or "PARSHANUT" or "MIDRASH" => "COMMENTARY",
+            // Every text that depends on its base text (comments on, expounds, annotates it).
+            "COMMENTARY" or "SUPER_COMMENTARY" or "PARSHANUT" or "MIDRASH"
+                or "DIBUR_HAMATCHIL" or "ELUCIDATION" or "EXPLICATION" or "FOOTNOTES" => "COMMENTARY",
             "REFERENCE" or "MISHNAH_IN_TALMUD" => "REFERENCE",
             "EIN_MISHPAT" => "EIN_MISHPAT",
-            "MESORAH_HASHAS" => "MESORAH_HASHAS",
+            // Older DBs spell it MESORAH_HASHAS, newer ones MESORAT_HASHAS.
+            "MESORAH_HASHAS" or "MESORAT_HASHAS" => "MESORAH_HASHAS",
             _ => "OTHER",
         };
 
@@ -87,7 +90,7 @@ namespace KitveiHakodesh.Core.SeforimDb
             var ownLinked = new HashSet<int>(ownForward.Select(f => f.Item1));
             foreach (int extra in bases.BooksBasedOn(new[] { bookId }))
                 if (extra != bookId && ownLinked.Add(extra)) ownForward.Add((extra, commentaryTypeId));
-            var ownGroups = BuildStaticGroups(ownForward, bases.BasesOf(new[] { bookId })[bookId], typeNames, facts);
+            var ownGroups = BuildStaticGroups(ownForward, bases.BasesOfOpenBook(bookId), typeNames, facts);
 
             // Its base texts, once each, in list order.
             var sourceIds = new List<int>();

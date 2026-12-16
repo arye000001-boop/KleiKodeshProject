@@ -86,17 +86,24 @@ for (int i = 0; i < args.Length; i++)
         case "--files-engine-smoke": return KitveiHakodeshService.Tests.FilesGoldenRig.EngineSmoke(args[++i]);
         case "--files-golden-synth":return KitveiHakodeshService.Tests.FilesGoldenRig.RunSynthetic(args[++i], args[++i]);
         case "--walk-measure": return KitveiHakodeshService.Tests.NoAdminChecks.RunWalkMeasure(args[Array.IndexOf(args, "--drive") + 1][0], args[Array.IndexOf(args, "--index") + 1], args[Array.IndexOf(args, "--wide") + 1]);
+        case "--walk-tree-measure": return KitveiHakodeshService.Tests.NoAdminChecks.RunWalkTreeMeasure(args[Array.IndexOf(args, "--root") + 1], int.Parse(args[Array.IndexOf(args, "--folders") + 1])) == 0 ? 0 : 1;
+        case "--volume-identity": return KitveiHakodeshService.Tests.ServiceVolumeProbe.Identity(args[Array.IndexOf(args, "--letter") + 1][0]);
+        case "--volumes-service-probe": { string A(string n) => args[Array.IndexOf(args, n) + 1]; return KitveiHakodeshService.Tests.ServiceVolumeProbe.Probe(A("--out"), A("--id"), long.Parse(A("--serial")), Array.IndexOf(args, "--label") >= 0 ? A("--label") : "", A("--rel"), Array.IndexOf(args, "--seconds") >= 0 ? int.Parse(A("--seconds")) : 300); }
+        case "--removable-drives-selftest": return KitveiHakodeshService.Tests.RemovableDriveChecks.Run(args[Array.IndexOf(args, "--root") + 1]) == 0 ? 0 : 1;
         case "--resumable-walk-selftest": return KitveiHakodeshService.Tests.NoAdminChecks.RunResumableWalk(args[Array.IndexOf(args, "--root") + 1]) == 0 ? 0 : 1;
         case "--crawler-background-selftest": return KitveiHakodeshService.Tests.NoAdminChecks.RunCrawler(args[Array.IndexOf(args, "--drive") + 1][0]) == 0 ? 0 : 1;
         case "--installed-copy-selftest": return KitveiHakodeshService.Tests.NoAdminChecks.RunInstalledCopy(bool.Parse(args[Array.IndexOf(args, "--expect-installed") + 1])) == 0 ? 0 : 1;
+        case "--shared-data-selftest": return KitveiHakodeshService.Tests.SharedDataChangesCheck.Run() == 0 ? 0 : 1;
         case "--userdb-carryover-selftest": return KitveiHakodeshService.Tests.UserDbCarryOverCheck.Run() == 0 ? 0 : 1;
         case "--otzaria-notes-selftest": return KitveiHakodeshService.Tests.OtzariaNotesCheck.Run() == 0 ? 0 : 1;
+        case "--personal-books-selftest": return KitveiHakodeshService.Tests.PersonalBooksMergeCheck.Run() == 0 ? 0 : 1;
         case "--notesbook-selftest": return KitveiHakodeshService.Tests.NotesBookCheck.Run() == 0 ? 0 : 1;
         case "--fts-scope-selftest": return KitveiHakodeshService.Tests.FtsSelectionScopeCheck.Run() == 0 ? 0 : 1;
         case "--index-order-selftest": return KitveiHakodeshService.Tests.IndexBookOrderCheck.Run() == 0 ? 0 : 1;
         case "--index-order-probe": return KitveiHakodeshService.Tests.IndexBookOrderCheck.Probe(args[++i]);
         case "--library-selftest": return KitveiHakodeshService.Tests.SeforimLibraryDownloadCheck.SelfTest() == 0 ? 0 : 1;
         case "--library-feed-live": return KitveiHakodeshService.Tests.SeforimLibraryDownloadCheck.FeedLive();
+        case "--library-pages-vs-api": return KitveiHakodeshService.Tests.SeforimLibraryDownloadCheck.PagesVsApi();
         case "--library-hash-real": return KitveiHakodeshService.Tests.SeforimLibraryDownloadCheck.HashReal(args[++i], args[++i]) == 0 ? 0 : 1;
         case "--bookprotection-selftest": return KitveiHakodeshService.Tests.BookProtectionCheck.Run() == 0 ? 0 : 1;
         case "--pdfjournal-selftest": return KitveiHakodeshService.Tests.PdfSaveJournalCheck.Run() == 0 ? 0 : 1;

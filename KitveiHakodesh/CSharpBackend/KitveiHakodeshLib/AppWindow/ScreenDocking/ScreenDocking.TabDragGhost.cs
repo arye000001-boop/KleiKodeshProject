@@ -42,7 +42,6 @@ namespace KitveiHakodeshLib.AppWindow
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
-                TopMost = true;
                 RightToLeft = RightToLeft.Yes;
                 BackColor = _dark ? Color.FromArgb(32, 32, 32) : Color.FromArgb(249, 249, 249);
                 Font = new Font("Segoe UI", 9f);
@@ -60,7 +59,7 @@ namespace KitveiHakodeshLib.AppWindow
                 {
                     const int CS_DROPSHADOW = 0x20000;
                     CreateParams cp = base.CreateParams;
-                    cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                    cp.ExStyle |= WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
                     cp.ClassStyle |= CS_DROPSHADOW;
                     return cp;
                 }
@@ -108,7 +107,7 @@ namespace KitveiHakodeshLib.AppWindow
 
                 // The tab: a rounded card, an accent mark at its start, icon and title.
                 var tab = new Rectangle(Px(6), Px(6), Width - Px(12), Px(32));
-                using (GraphicsPath path = Rounded(tab, Px(6)))
+                using (GraphicsPath path = RoundedRectangle(tab, Px(6)))
                 {
                     using (var brush = new SolidBrush(card)) g.FillPath(brush, path);
                     using (var pen = new Pen(hairline)) g.DrawPath(pen, path);
@@ -134,7 +133,7 @@ namespace KitveiHakodeshLib.AppWindow
                     var preview = new Rectangle(Px(6), tab.Bottom + Px(4), Width - Px(12), Height - tab.Bottom - Px(10));
                     if (preview.Height > 0)
                     {
-                        using (GraphicsPath clip = Rounded(preview, Px(6)))
+                        using (GraphicsPath clip = RoundedRectangle(preview, Px(6)))
                         {
                             GraphicsState state = g.Save();
                             g.SetClip(clip);
@@ -146,18 +145,19 @@ namespace KitveiHakodeshLib.AppWindow
                     }
                 }
             }
+        }
 
-            private static GraphicsPath Rounded(Rectangle r, int radius)
-            {
-                float d = radius * 2f;
-                var path = new GraphicsPath();
-                path.AddArc(r.Left, r.Top, d, d, 180, 90);
-                path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
-                path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-                path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
-                path.CloseFigure();
-                return path;
-            }
+        // Shared by the floating tab and the docking guide.
+        private static GraphicsPath RoundedRectangle(Rectangle r, int radius)
+        {
+            float d = radius * 2f;
+            var path = new GraphicsPath();
+            path.AddArc(r.Left, r.Top, d, d, 180, 90);
+            path.AddArc(r.Right - d, r.Top, d, d, 270, 90);
+            path.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            path.AddArc(r.Left, r.Bottom - d, d, d, 90, 90);
+            path.CloseFigure();
+            return path;
         }
     }
 }

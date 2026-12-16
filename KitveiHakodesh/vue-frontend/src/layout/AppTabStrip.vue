@@ -48,7 +48,14 @@ function withKey(label: string, id: string): string {
 const tabs = computed(() => tabStore.tabsIn(windowKey))
 const activeId = computed(() => tabStore.activeIdIn(windowKey))
 
-/** "title · toc path": the tab's tooltip (the strip itself shows the plain title). */
+/** The title on the tab itself: a search tab shows only what was searched (its icon already says "search"). */
+function stripTitle(tab: Tab): string {
+  const title = catalogBookTitle(tab)
+  const prefix = t('fullTextSearch.tabTitleQuery', { q: '' })
+  return tab.route === '/search' && title.startsWith(prefix) ? title.slice(prefix.length) || title : title
+}
+
+/** "title · toc path": the tab's tooltip (the strip itself shows stripTitle). */
 function tooltipFor(tab: Tab): string {
   const title = catalogBookTitle(tab)
   return tab.tocPath ? `${title} · ${tab.tocPath}` : title
@@ -281,7 +288,7 @@ const stripStyle = computed(() => ({
         @contextmenu.prevent="onTabContextMenu($event, tab)"
       >
         <AppTabIcon :tab="tab" />
-        <span v-if="!tab.pinned" class="app-tab-strip-title">{{ catalogBookTitle(tab) }}</span>
+        <span v-if="!tab.pinned" class="app-tab-strip-title">{{ stripTitle(tab) }}</span>
         <button
           v-if="!tab.pinned"
           type="button"
@@ -422,17 +429,14 @@ const stripStyle = computed(() => ({
   border-radius: 4px;
   background: transparent;
   color: inherit;
-  opacity: 0;
   cursor: pointer;
 }
-.app-tab-strip-tab:hover .app-tab-strip-close,
-.app-tab-strip-tab.active .app-tab-strip-close {
-  opacity: 1;
+/* A hidden close takes no room: the title uses that space. It shows on the active tab, hover and keyboard focus. */
+.app-tab-strip-tab:not(.active):not(:hover):not(:focus-within) .app-tab-strip-close {
+  display: none;
 }
-/* Narrow inactive tabs: icon only (title and close gone). The active tab always keeps icon + close. */
-@container (max-width: 72px) {
-  .app-tab-strip-title { display: none; }
-}
+/* Narrow tabs: the title simply clips away (flex min-width 0), never hidden by a container query -
+   that query could stay stuck on "narrow" and hide titles in wide tabs. The active tab always keeps its close. */
 @container (max-width: 55px) {
   .app-tab-strip-close { display: none; }
 }

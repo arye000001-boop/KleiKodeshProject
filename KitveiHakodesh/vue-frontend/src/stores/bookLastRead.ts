@@ -8,8 +8,9 @@ import { dbGet, dbSet, dbDelete, dbCount, dbListEntries } from '@/utils/persiste
  * outlives tab close, which is what makes it different from the `BookState` in
  * `tabStatePersistence.ts` (same shape, but scoped to one tab's view of the book).
  *
- * Owns both caps: the in-memory one below, and the 1000-entry on-disk one enforced
- * by `writeLastRead`. Always write through `setLastReadPos` so both are applied.
+ * A file's entry (`file:<path>`) says only that it was last left in editing mode; a file last read has none.
+ *
+ * Owns the 1000-entry cap, enforced by `writeLastRead`: always write through `setLastReadPos`.
  */
 
 const LASTREAD_DB = 'app-lastread'
@@ -98,36 +99,30 @@ async function writeLastRead(bookId: number, value: LastReadState): Promise<void
   diskCount -= keysToDelete.length
 }
 
-// ── In-memory cache ───────────────────────────────────────────────────────────
+// ── Files: the editing mode ───────────────────────────────────────────────────
 
-/**
- * In-memory cache. Not tied to any lifecycle — a book's last-read position stays
- * relevant after its tab closes — so it needs an explicit size cap instead.
- */
-const lastReadCache = new Map<number, LastReadState | null>()
+const fileKey = (filePath: string) => `file:${filePath.toLowerCase()}`
 
-/** Cap for the in-memory cache only; the on-disk cap is `DISK_MAX` above. */
-const MEMORY_CACHE_MAX = 200
+export async function getFileLastEditing(filePath: string): Promise<boolean> {
+  return !!(await dbGet<{ editing?: boolean }>(LASTREAD_DB, fileKey(filePath)))?.editing
+}
+
+export function setFileLastEditing(filePath: string, editing: boolean): Promise<void> {
+  return editing ? dbSet(LASTREAD_DB, fileKey(filePath), { editing: true, savedAt: Date.now() }) : dbDelete(LASTREAD_DB, fileKey(filePath))
+}
+
+// ── Read / write ──────────────────────────────────────────────────────────────
+// No copy in memory: the Word pane and the desktop app both write here, and a kept copy reopened a book at an older place.
 
 /** A tab being opened awaits this before reading, so the previous write has committed. */
 let pendingLastReadSave: Promise<void> | null = null
 
-export function getLastReadPos(bookId: number): Promise<LastReadState | null> {
-  if (lastReadCache.has(bookId)) return Promise.resolve(lastReadCache.get(bookId)!)
-  const read = async () => {
-    const value = await readLastRead(bookId)
-    lastReadCache.set(bookId, value)
-    return value
-  }
-  return pendingLastReadSave ? pendingLastReadSave.then(read) : read()
+export async function getLastReadPos(bookId: number): Promise<LastReadState | null> {
+  await pendingLastReadSave?.catch(() => { /* reported by whoever saved */ })
+  return readLastRead(bookId)
 }
 
 export function setLastReadPos(bookId: number, position: LastReadState): Promise<void> {
-  lastReadCache.set(bookId, position)
-  // FIFO eviction — Map iterates in insertion order, so the first key is the oldest.
-  if (lastReadCache.size > MEMORY_CACHE_MAX) {
-    lastReadCache.delete(lastReadCache.keys().next().value!)
-  }
   pendingLastReadSave = writeLastRead(bookId, position)
   return pendingLastReadSave
 }

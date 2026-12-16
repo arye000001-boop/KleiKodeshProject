@@ -11,17 +11,6 @@ namespace KitveiHakodeshLib.AppWindow
         private int _hotCaptionButton;
         private int _pressedCaptionButton;
 
-        // WinForms' own Form.RestoreWindowBoundsIfNecessary() grows the window by the
-        // reclaimed-caption height on every restore-from-minimize: its cached restore
-        // rectangle disagrees with this custom caption-reclaiming frame, so each restore
-        // adds ~one caption height and the error compounds over repeated cycles.
-        //
-        // We snapshot the true Normal bounds at minimize time, then after the restore
-        // settles (posted via BeginInvoke, since the bogus correction arrives on a later
-        // WM_SIZE, not synchronously during SC_RESTORE) reassert them if WinForms drifted.
-        private Rectangle? _boundsBeforeMinimize;
-        private bool _restoreFixPending;
-
         // Per-window DPI, not GetSystemMetrics: that answers for the thread's DPI context
         // (system DPI for a system-aware or mixed-mode host such as Word), so on a monitor
         // with another scale the maximized inset and top resize band came out wrong.
@@ -60,42 +49,39 @@ namespace KitveiHakodeshLib.AppWindow
         /// <summary>Set by ScreenDocking.Attach: this window takes part in screen docking.</summary>
         internal bool ScreenDockingAttached { get; set; }
 
+        private const int WM_WINDOWPOSCHANGED = 0x0047;
+
+        // Handling WM_WINDOWPOSCHANGED: Windows has just placed the window.
+        private bool _placedByWindows;
+        // The client size when last neither minimized nor maximized: what WinForms remembers too.
+        private Size _normalClientSize;
+
+        /// <summary>
+        /// A window back from minimized or maximized is where Windows put it. WinForms then places it again
+        /// from the client size it remembers, adding a standard title bar this window does not have: a title
+        /// bar taller, and no longer snapped. That one call is left out; bounds our own code set meanwhile
+        /// are another size and go through.
+        /// </summary>
+        protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
+        {
+            if (_placedByWindows && !_normalClientSize.IsEmpty && new Size(width, height) == SizeFromClientSize(_normalClientSize)) return;
+            base.SetBoundsCore(x, y, width, height, specified);
+        }
+
         private void WndProcCore(ref Message m)
         {
-            // Snapshot the real Normal bounds as the window leaves Normal for Minimized,
-            // and arm the post-restore correction when it comes back.
-            if (m.Msg == NativeMethods.WM_SIZE)
-            {
-                int sizeType = m.WParam.ToInt32();
-                BeginInvoke(new Action(UpdateContentRegions));
-                if (sizeType == NativeMethods.SIZE_MINIMIZED)
-                {
-                    _boundsBeforeMinimize = RestoreBounds;
-                }
-                else if (sizeType == NativeMethods.SIZE_MAXIMIZED)
-                {
-                    // Restored straight to maximized (e.g. taskbar-restoring a window that
-                    // was maximized before minimizing) — the Normal-bounds correction below
-                    // doesn't apply; drop the snapshot so it can't fire on a later restore.
-                    _boundsBeforeMinimize = null;
-                }
-                else if (sizeType == NativeMethods.SIZE_RESTORED && _boundsBeforeMinimize.HasValue && !_restoreFixPending)
-                {
-                    _restoreFixPending = true;
-                    Rectangle expected = _boundsBeforeMinimize.Value;
-                    _boundsBeforeMinimize = null;
+            if (m.Msg == NativeMethods.WM_SIZE) BeginInvoke(new Action(UpdateContentRegions));
 
-                    // Run after all restore-related messages (including the stray WM_SIZE
-                    // where WinForms grows RestoreBounds) have been processed.
-                    BeginInvoke(new Action(() =>
-                    {
-                        _restoreFixPending = false;
-                        if (WindowState == FormWindowState.Normal && Bounds != expected)
-                        {
-                            Bounds = expected;
-                        }
-                    }));
-                }
+            if (m.Msg == WM_WINDOWPOSCHANGED)
+            {
+                bool outer = _placedByWindows;
+                _placedByWindows = true;
+                try { base.WndProc(ref m); }
+                finally { _placedByWindows = outer; }
+                if (IsHandleCreated && !NativeMethods.IsIconic(Handle) && !NativeMethods.IsZoomed(Handle)
+                    && NativeMethods.GetClientRect(Handle, out NativeMethods.RECT client))
+                    _normalClientSize = new Size(client.right, client.bottom);
+                return;
             }
 
             switch (m.Msg)
@@ -178,7 +164,9 @@ namespace KitveiHakodeshLib.AppWindow
                             }
                             else if (CaptionButtonRect(NativeMethods.HTHELP).Contains(p))
                             {
-                                m.Result = new IntPtr(NativeMethods.HTHELP);
+                                // Docked: the "more" toggle stands where maximize was, so Windows 11 must see it as
+                                // the maximize button (Snap Layouts flyout on hover, Win+Z). WM_NC* messages map it back.
+                                m.Result = new IntPtr(_compactCaption ? NativeMethods.HTMAXBUTTON : NativeMethods.HTHELP);
                             }
                         }
                     }
@@ -188,7 +176,7 @@ namespace KitveiHakodeshLib.AppWindow
 
                 case NativeMethods.WM_NCMOUSEMOVE:
                 {
-                    int hit = (int) m.WParam;
+                    int hit = CaptionButtonFromNcHit((int) m.WParam);
                     bool overButton = hit == NativeMethods.HTMINBUTTON || hit == NativeMethods.HTMAXBUTTON || hit == NativeMethods.HTCLOSE || hit == NativeMethods.HTHELP;
 
                     SetHotCaptionButton(overButton ? hit : 0);
@@ -229,8 +217,9 @@ namespace KitveiHakodeshLib.AppWindow
                     break;
 
                 case NativeMethods.WM_NCLBUTTONDOWN:
+                case NativeMethods.WM_NCLBUTTONDBLCLK:   // the second click of a quick double click: a press too, never DefWindowProc's maximize
                 {
-                    int hit = (int) m.WParam;
+                    int hit = CaptionButtonFromNcHit((int) m.WParam);
 
                     if (hit == NativeMethods.HTMINBUTTON || hit == NativeMethods.HTMAXBUTTON || hit == NativeMethods.HTCLOSE || hit == NativeMethods.HTHELP)
                     {
@@ -246,7 +235,7 @@ namespace KitveiHakodeshLib.AppWindow
 
                 case NativeMethods.WM_NCLBUTTONUP:
                 {
-                    int hit = (int) m.WParam;
+                    int hit = CaptionButtonFromNcHit((int) m.WParam);
 
                     if (_pressedCaptionButton != 0)
                     {
@@ -297,6 +286,15 @@ namespace KitveiHakodeshLib.AppWindow
             }
 
             base.WndProc(ref m);
+        }
+
+        /// <summary>
+        /// The caption button a WM_NC* hit code means: when docked, HTMAXBUTTON is the "more" toggle
+        /// (HTHELP internally), reported as maximize only so Windows shows its Snap Layouts flyout.
+        /// </summary>
+        private int CaptionButtonFromNcHit(int hit)
+        {
+            return _compactCaption && hit == NativeMethods.HTMAXBUTTON ? NativeMethods.HTHELP : hit;
         }
 
         private static Point ScreenPointFromLParam(IntPtr lParam)

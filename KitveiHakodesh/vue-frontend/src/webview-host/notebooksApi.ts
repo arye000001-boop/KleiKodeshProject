@@ -14,6 +14,8 @@ export interface NotebookFile {
 export interface FastDocViewEditResult {
   blockCount: number
   caretBlock: number
+  /** 'insertTable' / 'table' / 'splitCell': the caret's place in `caretBlock` */
+  caretOffset?: number
   hasEdits: boolean
   canUndo: boolean
   canRedo: boolean
@@ -21,15 +23,19 @@ export interface FastDocViewEditResult {
   recovered: boolean
   /** `start`: unsaved edits of an earlier session were dropped (the file was changed outside since). */
   droppedEdits: boolean
+  /** `start`: unsaved edits of an earlier session were saved as this separate file (the file was changed outside since). */
+  rescuedPath?: string | null
   /** 'format': runs left unformatted (inside links, content controls, ...: not formatted yet); tell the user when > 0 */
   unformattedRuns: number
   /** 'format': tables in the range, left unformatted (not formatted yet); tell the user when > 0 */
   skippedTables: number
   /** 'replaceMatches': how many matches were replaced (0: nothing changed, no undo step) */
   replaced?: number
+  /** 'paragraph' with indentSteps: the range holds a list item (changed, or at its first / last level already) */
+  hasListItem?: boolean
   /** Counts up when the notes may have changed (a note made, deleted, renumbered, its text edited): the notes are listed again. */
   noteVersion?: number
-  /** 'insertNote': the new reference's place among the paragraph's note references (the note editor opens on it) */
+  /** 'insertNote': the new reference's place among the paragraph's note references (typed there) */
   noteOrdinal?: number
 }
 
@@ -47,7 +53,8 @@ export interface FastDocViewSaveResult {
 export const FAST_DOC_VIEW_CHANGED_OUTSIDE = 'FastDocViewChangedOutside'
 /**
  * The service's error when a format / style edit was refused: `FastDocViewEditRefused:<reason>: detail`, reason one of
- * Field (a field's code), TrackedChange (a tracked deletion), Style (a style the document lacks), Other.
+ * Field (a field's code), TrackedChange (a tracked deletion), Style (a style the document lacks), ChangedOutside (a big
+ * file changed on disk during edits), Other.
  */
 export const FAST_DOC_VIEW_EDIT_REFUSED = 'FastDocViewEditRefused'
 /** The service's error when an edit's place is past the paragraph's text or runs (the page and the file disagree). */
@@ -60,41 +67,251 @@ export type FastDocViewEditAction =
   | { action: 'start' | 'undo' | 'redo' | 'flush' | 'revert' }
   /** continuesUndoStep: the typing goes on, one undo step takes this edit back with the ones before it */
   /** clearFormat: the new text has no direct run formatting (typed after "Clear character formatting" at a caret) */
-  | { action: 'text'; block: number; offset: number; length: number; text: string; continuesUndoStep?: boolean; clearFormat?: boolean }
+  /** a run format's fields: the new text gets them in the same edit (Word's caret formatting: Bold pressed at a caret) */
+  | ({ action: 'text'; block: number; offset: number; length: number; text: string; continuesUndoStep?: boolean; clearFormat?: boolean } & FastDocViewRunFormat)
   | { action: 'split'; block: number; offset: number }
   | { action: 'join'; block: number }
   /** paste / typing over a selection: [block offset, endBlock endOffset) becomes `lines`, one paragraph each, one undo step */
-  | { action: 'replace'; block: number; offset: number; endBlock: number; endOffset: number; lines: string[] }
+  /** paragraphs: a rich paste (Keep Source / Merge Formatting) - `lines` with each run's formatting and each pasted mark's style */
+  | { action: 'replace'; block: number; offset: number; endBlock: number; endOffset: number; lines: string[]; paragraphs?: FastDocViewPastedParagraph[] }
   /** run formatting over [block offset, endBlock endOffset), one undo step; a field left out is not touched */
   /**
    * clearFormat: Word's "Clear character formatting" (every direct run property removed first); resetParagraphs: "Clear All
    * Formatting" (the paragraphs the range touches reset to Normal too)
    */
   | ({ action: 'format'; block: number; offset: number; endBlock: number; endOffset: number; clearFormat?: boolean; resetParagraphs?: boolean } & FastDocViewRunFormat)
-  /** paragraph style on paragraphs block..endBlock; styleId null = Normal */
-  | { action: 'style'; block: number; endBlock: number; styleId: FastDocViewParagraphStyleId | null }
+  /** paragraph style on paragraphs block..endBlock (in a table: its cell paragraphs from offset to endOffset); styleId null = Normal */
+  /** styleId: a notebook style id (Normal, Heading1-6: added when missing) or a document style's Word name (Home > Styles' gallery) */
+  | { action: 'style'; block: number; offset: number; endBlock: number; endOffset: number; styleId: FastDocViewParagraphStyleId | string | null }
+  /** Home > Styles > Create a Style: a paragraph style `styleName` with the look of the text at `offset`, put on paragraphs block..endBlock, one undo step */
+  /** the run format fields: a format pending at the caret, part of the look */
+  | ({ action: 'createStyle'; block: number; offset: number; endBlock: number; endOffset: number; styleName: string; clearFormat?: boolean } & FastDocViewRunFormat)
+  /** a style's right-click menu > Update to Match Selection: the style gets the look of the text at `offset` (and goes on block..endBlock); styleId as in 'style' */
+  | ({ action: 'updateStyle'; block: number; offset: number; endBlock: number; endOffset: number; styleId: string; clearFormat?: boolean } & FastDocViewRunFormat)
+  /** the user's own style (by its id) renamed / deleted, its paragraphs then in the default style; `block`: where the caret is */
+  | { action: 'renameStyle'; block: number; styleId: string; styleName: string }
+  | { action: 'deleteStyle'; block: number; styleId: string }
+  /** Home > Paragraph / the Paragraph dialog: paragraph properties on paragraphs block..endBlock (a field left out is not touched), one undo step */
+  | ({ action: 'paragraph'; block: number; offset: number; endBlock: number; endOffset: number } & FastDocViewParagraphFormat)
+  /** Home > Sort: paragraphs block..endBlock in order of their text, one undo step */
+  | { action: 'sortParagraphs'; block: number; endBlock: number; descending?: boolean }
   /**
-   * find / replace: every match (FastDocViewFindOptions) in paragraphs block..endBlock becomes `text` (a regex's $1...
-   * expanded), or with `occurrence` >= 0 only that match of paragraph `block`; one undo step
+   * find / replace: every match (FastDocViewFindOptions) in paragraphs block..endBlock that can be replaced (words standing
+   * together in the typed order; one word always) becomes `text`, or with `occurrence` >= 0 only that match of paragraph `block`; one undo step
    */
   | ({ action: 'replaceMatches'; block: number; endBlock: number; text: string; occurrence: number } & FastDocViewFindOptions)
-  /** a footnote at `offset` of paragraph `block` (Ctrl+Alt+F): its reference and a new empty note, one undo step */
-  | { action: 'insertNote'; block: number; offset: number }
-  /** the note referenced `ordinal`-th in paragraph `block` (body order, both kinds) gets the plain text `lines`, one note paragraph each */
-  | { action: 'noteText'; block: number; ordinal: number; lines: string[]; noteId: number }
+  /**
+   * the editor's own find / replace (useVsCodeFind): `places` holds four numbers a change - block, offset, end block, end offset -
+   * ascending, as the text was before any of them; `replacements` a text each, or one for all ('\n': a new paragraph); one undo step
+   */
+  | { action: 'replaceEach'; block: number; endBlock: number; places: number[]; replacements: string[] }
+  /** a footnote (Ctrl+Alt+F) or an endnote (Ctrl+Alt+D) at `offset` of paragraph `block`: its reference and a new empty note, one undo step */
+  | { action: 'insertNote'; block: number; offset: number; noteKind?: FastDocViewNoteKind }
+  /** Word's "Footnote and Endnote" dialog, whole document: every section's notes of `noteKind` get these properties, one undo step */
+  | ({ action: 'noteProperties'; noteKind: FastDocViewNoteKind } & FastDocViewNoteKindPropertiesFields)
+  /** the note referenced `ordinal`-th in paragraph `block` (body order, both kinds) edited where it is drawn: `noteEdits` in order, one undo step */
+  | { action: 'note'; block: number; ordinal: number; noteId: number; noteEdits: FastDocViewNoteEdit[] }
   /** that reference deleted, and its note with it */
   | { action: 'deleteNote'; block: number; ordinal: number }
+  /** Insert > Table: rows x columns empty cells at `offset` (a paragraph is split there; in a cell: a table in it); caretBlock / caretOffset: its first cell */
+  | { action: 'insertTable'; block: number; offset: number; rows: number; columns: number }
+  /** a command on the innermost table at [offset, endOffset) of table `block`, one undo step */
+  | { action: 'table'; block: number; offset: number; endOffset: number; command: FastDocViewTableCommand }
+  /** the cell at [offset, endOffset) of table `block` made rows x columns cells, its text in the first; several cells are merged first (one undo step) */
+  | { action: 'splitCell'; block: number; offset: number; endOffset: number; rows: number; columns: number }
 
-/** What find / replace looks for: `query` as typed, or a .NET regular expression (`isRegex`). */
+/** An edit inside a note: the body's own, its blocks counting the note's paragraphs from 0 (no lists, styles or tables). */
+export type FastDocViewNoteEdit =
+  | { action: 'replace'; block: number; offset: number; endBlock: number; endOffset: number; lines: string[] }
+  | Extract<FastDocViewEditAction, { action: 'format' | 'paragraph' }>
+
+/** insertRowBelow: an empty row like the selection's last one, below it. */
+/** Columns go in the table's own order: in a right-to-left table "before" is at the right. */
+export type FastDocViewTableCommand = 'deleteTable' | 'insertRowBelow' | 'insertRowsAbove' | 'insertRowsBelow'
+  | 'insertColumnsBefore' | 'insertColumnsAfter' | 'deleteRows' | 'deleteColumns' | 'mergeCells'
+
+export type FastDocViewNoteKind = 'footnote' | 'endnote'
+/** Where a note kind's notes go (ST_FtnPos / ST_EdnPos): a footnote's page bottom or below the text, an endnote's section or document end. */
+export type FastDocViewNotePosition = 'pageBottom' | 'beneathText' | 'sectEnd' | 'docEnd'
+/** When a note kind's numbering starts again (ST_RestartNumber). */
+export type FastDocViewNoteRestart = 'continuous' | 'eachSect' | 'eachPage'
+
+/** One note kind's properties: Word's "Footnote and Endnote" dialog (numFormat: an ST_NumberFormat name, e.g. 'decimal', 'hebrew1'). */
+export interface FastDocViewNoteKindProperties {
+  position: FastDocViewNotePosition
+  format: string
+  start: number
+  restart: FastDocViewNoteRestart
+}
+/** The same, as the 'noteProperties' edit sends them. */
+export interface FastDocViewNoteKindPropertiesFields {
+  notePosition: FastDocViewNotePosition
+  noteFormat: string
+  noteStart: number
+  noteRestart: FastDocViewNoteRestart
+}
+/** The footnote and endnote properties of the document's last section (the dialog opens on them). */
+export interface FastDocViewNoteProperties {
+  footnote: FastDocViewNoteKindProperties
+  endnote: FastDocViewNoteKindProperties
+}
+
+/** Word's defaults (a section without w:footnotePr / w:endnotePr): footnotes 1, 2, 3 at the page's bottom, endnotes i, ii, iii at the document's end. */
+export const DEFAULT_NOTE_PROPERTIES: FastDocViewNoteProperties = {
+  footnote: { position: 'pageBottom', format: 'decimal', start: 1, restart: 'continuous' },
+  endnote: { position: 'docEnd', format: 'lowerRoman', start: 1, restart: 'continuous' },
+}
+
+export async function fastDocViewNoteProperties(documentId: string): Promise<FastDocViewNoteProperties> {
+  return (await serviceCall<FastDocViewNoteProperties>('fastDocViewNoteProperties', { documentId }))!
+}
+
+/** A rich paste's run: its text and formatting (clearFormat: the formatting of the text it joins dropped first). */
+export interface FastDocViewPastedRun extends FastDocViewRunFormat {
+  text: string
+  clearFormat?: boolean
+}
+
+/**
+ * A rich paste's paragraph: its runs, its mark's style (omitted: it keeps the destination paragraph's), and its list
+ * (listKind omitted: not a list item; listLevel 0-8): the service gives it a docx list of that kind.
+ */
+export interface FastDocViewPastedParagraph {
+  runs: FastDocViewPastedRun[]
+  /** A notebook style's id, or any style's Word name. */
+  styleId?: FastDocViewPastedStyleId | string
+  /** The look of the style `styleId` names, for a notebook that lacks it: on the style's first paragraph of the paste. */
+  style?: FastDocViewPastedStyle
+  listKind?: 'bullet' | 'number'
+  listLevel?: number
+}
+
+/** A paragraph style a paste brings: its Word name and what of its look differs from Normal's (twips, half-points, RRGGBB; alignment as w:jc). */
+export interface FastDocViewPastedStyle {
+  name: string
+  /** Shown in Home > Styles. */
+  gallery: boolean
+  bold?: boolean
+  italic?: boolean
+  underline?: boolean
+  color?: string
+  shading?: string
+  fontName?: string
+  bidiFontName?: string
+  sizeHalfPoints?: number
+  bidiSizeHalfPoints?: number
+  alignment?: 'left' | 'center' | 'right' | 'both'
+  spaceBefore?: number
+  spaceAfter?: number
+  indentStart?: number
+  indentEnd?: number
+  firstLine?: number
+  line?: number
+  lineRule?: 'auto' | 'exact' | 'atLeast'
+  /** 0-8: a heading of level 1-9. */
+  outlineLevel?: number
+}
+
+/** The styles a rich paste brings by id: the notebook's own, and Word's Title, Subtitle and heading 4-6 (the service adds the style when missing). */
+export type FastDocViewPastedStyleId = FastDocViewParagraphStyleId | 'Title' | 'Subtitle' | 'Heading4' | 'Heading5' | 'Heading6'
+
+/**
+ * What find / replace looks for, read as the in-document search reads it: one plain word a substring (niqqud ignored), several
+ * words or operator signs the library search's query language, with its word distance and order when given.
+ */
 export interface FastDocViewFindOptions {
   query: string
-  matchCase: boolean
-  wholeWord: boolean
-  isRegex: boolean
+  maxWordDistance?: number
+  requireOrdered?: boolean
+}
+
+/** A paragraph's matches: [start, length, ...] as offsets in `text`, its text as the edit offsets count it. */
+export interface FastDocViewFoundPlaces {
+  block: number
+  text: string
+  startsAndLengths: number[]
 }
 
 /** Paragraph styles the notebook template defines (NotebookTemplate.cs). */
 export type FastDocViewParagraphStyleId = 'Normal' | 'Heading1' | 'Heading2' | 'Heading3'
+
+/**
+ * Paragraph properties (w:pPr), twips. alignment: ST_Jc 'left' | 'center' | 'right' | 'both', logical (left = the paragraph's start,
+ * as the renderer reads w:jc), '' removes it. indentSteps: Increase (+1) / Decrease (-1) Indent (a list item changes level).
+ * firstLine: negative = hanging. shading: RRGGBB, '' removes. borders: 'none' or sides with + / -, e.g. 'bottom+,top-' (left / right: the physical sides).
+ * list: 'none', 'bullet:<char>', 'number:<ST_NumberFormat>:<lvlText>' ('continue:' before it joins any number list above), 'multilevel:decimal|outline|hebrew'.
+ */
+export interface FastDocViewParagraphFormat {
+  alignment?: 'left' | 'center' | 'right' | 'both' | ''
+  rightToLeft?: boolean
+  indentStart?: number
+  indentEnd?: number
+  firstLine?: number
+  indentSteps?: number
+  /** `indentSteps` for the range's list items alone (Tab / Shift+Tab over a selection): plain paragraphs and tables stay. */
+  listItemsOnly?: boolean
+  spaceBefore?: number
+  spaceAfter?: number
+  line?: number
+  lineRule?: 'auto' | 'exact' | 'atLeast'
+  shading?: string
+  borders?: string
+  list?: string
+  /** This many characters at the first paragraph's start deleted in the same edit (a list marker typed as text). */
+  deleteTextStart?: number
+}
+
+/** A paragraph's resolved look (style + its own properties), twips; alignment logical as FastDocViewParagraphFormat's. */
+export interface FastDocViewParagraphLooks {
+  alignment: 'left' | 'center' | 'right' | 'both'
+  rightToLeft: boolean
+  indentStart: number
+  indentEnd: number
+  firstLine: number
+  spaceBefore: number
+  spaceAfter: number
+  line: number
+  lineRule: 'auto' | 'exact' | 'atLeast'
+  shading: string | null
+  borders: string[]
+  listKind: 'bullet' | 'number' | null
+  listFormat: string | null
+  listText: string | null
+  listLevel: number
+  /** the paragraph's style id (its w:pStyle; the default paragraph style when it has none) */
+  styleId?: string | null
+}
+
+/** In a table: its cell paragraph at `offset`. null: the block has no paragraph to edit (a note drawn after the text). */
+/** `noteOrdinal`: a paragraph of the note referenced there in `block` instead, `offset` its number in the note. */
+export async function fastDocViewParagraphLooks(documentId: string, block: number, offset = 0, noteOrdinal = -1): Promise<FastDocViewParagraphLooks | null> {
+  return (await serviceCall<FastDocViewParagraphLooks>('fastDocViewParagraphLooks', { documentId, block, offset, noteOrdinal })) ?? null
+}
+
+/**
+ * Home > Styles' gallery entry (the document's Quick Styles, then the notebook's Heading 1-3 it lacks). `apply`: the style edit's
+ * styleId; `id`: the style id a paragraph's look names (null until the style is in the document). The look: size in half-points
+ * (0 = default), color RRGGBB or null, font or null.
+ */
+export interface FastDocViewQuickStyle {
+  id: string | null
+  name: string
+  apply: string
+  isDefault: boolean
+  sizeHalfPoints: number
+  bold: boolean
+  italic: boolean
+  underline: boolean
+  allCaps: boolean
+  color: string | null
+  fontName: string | null
+  /** the user's own style, not one of Word's: it can be renamed and deleted */
+  isCustom?: boolean
+}
+
+export async function fastDocViewQuickStyles(documentId: string): Promise<FastDocViewQuickStyle[]> {
+  return (await serviceCall<FastDocViewQuickStyle[]>('fastDocViewQuickStyles', { documentId })) ?? []
+}
 
 /** Word's highlight colors (ECMA-376 ST_HighlightColor); 'none' removes the highlight. */
 export type FastDocViewHighlight =
@@ -111,7 +328,22 @@ export interface FastDocViewRunFormat {
   highlight?: FastDocViewHighlight
   /** half-points (24 = 12 pt); 0 removes it */
   fontSizeHalfPoints?: number
+  /** Word's underline styles (ECMA-376 ST_Underline); 'none' turns it off */
+  underlineStyle?: FastDocViewUnderlineStyle
+  strike?: boolean
+  vertAlign?: 'superscript' | 'subscript' | 'baseline'
+  /** a font face for every script; '' removes it */
+  fontName?: string
+  /** Word's Change Case: the text itself changes */
+  changeCase?: FastDocViewCaseChange
+  /** Grow (+) / Shrink (-) Font steps on Word's size list; runs without their own size start from growBaseHalfPoints */
+  growSteps?: number
+  growBaseHalfPoints?: number
 }
+
+/** Word's Home > Font underline menu (ST_Underline values). */
+export type FastDocViewUnderlineStyle = 'single' | 'words' | 'double' | 'thick' | 'dotted' | 'dash' | 'dotDash' | 'dotDotDash' | 'wave' | 'none'
+export type FastDocViewCaseChange = 'sentence' | 'lower' | 'upper' | 'title' | 'toggle'
 
 /** The book's notebook under `folder` (the catalog's folders, the book's title); `create` makes it (folders + empty notebook). */
 export async function notebookFile(folder: string, categoryPath: string[], title: string, create: boolean): Promise<NotebookFile> {
@@ -132,20 +364,44 @@ export async function fastDocViewFind(documentId: string, options: FastDocViewFi
     ?? { hitBlocks: [], hitCounts: [], nextBlock: -1, reachedEnd: true }
 }
 
-/** The plain text of the note referenced `ordinal`-th in paragraph `block`, one line per note paragraph (the note editor's text). */
-export interface FastDocViewNoteText {
-  lines: string[]
-  /** The note's id: sent back with its new text (refused when the reference points at another note by then). */
-  noteId: number
+/** Consecutive blocks' texts as edit offsets count them (null: no text to edit, or not the text asked for) and their note marks' spans ([start, end, ...], null: none). */
+export interface FastDocViewFindTexts {
+  texts: (string | null)[]
+  marks: (number[] | null)[]
+  nextBlock: number
+  reachedEnd: boolean
 }
 
+/** One bounded step of the page's own find: the texts of up to `maxBlocks` blocks (the service caps it at 2000) from `fromBlock`; with `containing` only those that have it (case aside). */
+export async function fastDocViewFindTexts(documentId: string, fromBlock: number, maxBlocks: number, containing?: string): Promise<FastDocViewFindTexts> {
+  return (await serviceCall<FastDocViewFindTexts>('fastDocViewFindTexts', { documentId, fromBlock, maxBlocks, containing })) ?? { texts: [], marks: [], nextBlock: -1, reachedEnd: true }
+}
+
+/** Where a find's matches are in the paragraphs `blocks` (the shown rows, 500 at most): the matches fastDocViewFind counts. */
+export async function fastDocViewFindPlaces(documentId: string, options: FastDocViewFindOptions, blocks: readonly number[]): Promise<FastDocViewFoundPlaces[]> {
+  return (await serviceCall<FastDocViewFoundPlaces[]>('fastDocViewFindPlaces', { documentId, ...options, blocks: [...blocks] })) ?? []
+}
+
+/** The note referenced `ordinal`-th in paragraph `block`, for typing in it where it is drawn. */
+export interface FastDocViewNoteText {
+  /** The note's id: sent back with its edits (refused when the reference points at another note by then). */
+  noteId: number
+  /** The note as it is drawn. */
+  html: string
+  /** Its own paragraphs' texts, as FastDocViewNoteEdit offsets count them; null: a paragraph that is not edited. */
+  paragraphs: (string | null)[]
+}
+
+/** No note (a notebook not made yet). */
+export const NO_NOTE_TEXT: FastDocViewNoteText = { noteId: -1, html: '', paragraphs: [] }
+
 export async function fastDocViewNoteText(documentId: string, block: number, ordinal: number): Promise<FastDocViewNoteText> {
-  return (await serviceCall<FastDocViewNoteText>('fastDocViewNoteText', { documentId, block, ordinal })) ?? { lines: [''], noteId: -1 }
+  return (await serviceCall<FastDocViewNoteText>('fastDocViewNoteText', { documentId, block, ordinal })) ?? NO_NOTE_TEXT
 }
 
 /** The paragraph's text as edit offsets count it (its runs' texts; a tab '\t', a line break '\n'). */
-export async function fastDocViewParagraphText(documentId: string, block: number): Promise<string> {
-  return (await serviceCall<string>('fastDocViewParagraphText', { documentId, block })) ?? ''
+export async function fastDocViewParagraphText(documentId: string, block: number, keepsCodes = false): Promise<string> {
+  return (await serviceCall<string>('fastDocViewParagraphText', { documentId, block, keepsCodes })) ?? ''
 }
 
 /**
@@ -163,6 +419,11 @@ export async function fastDocViewSaveEdits(documentId: string, overwrite = false
  * paragraph the editor does not model (a field, a tracked deletion), gives all its paragraphs whole: offsets are not
  * applied inside it (a selection starting or ending there takes all of that block).
  */
+/** The range [block offset, endBlock endOffset) as clipboard HTML (Word-like paragraphs, headings, lists, run formatting inline). */
+export async function fastDocViewSelectionHtml(documentId: string, block: number, offset: number, endBlock: number, endOffset: number): Promise<string> {
+  return (await serviceCall<string>('fastDocViewSelectionHtml', { documentId, block, offset, endBlock, endOffset })) ?? ''
+}
+
 export async function fastDocViewSelectionText(documentId: string, block: number, offset: number, endBlock: number, endOffset: number): Promise<string> {
   return (await serviceCall<string>('fastDocViewSelectionText', { documentId, block, offset, endBlock, endOffset })) ?? ''
 }
@@ -178,8 +439,9 @@ export interface FastDocViewSaveCopyResult {
  * The rescue when this version cannot be saved over the file (`cannotOverwrite`): writes the held edited version to a
  * new file beside the notebook; the original is not touched and the edits stay held.
  */
-export async function fastDocViewSaveEditsAsCopy(documentId: string): Promise<FastDocViewSaveCopyResult> {
-  return (await serviceCall<FastDocViewSaveCopyResult>('fastDocViewSaveEditsAsCopy', { documentId }))!
+export async function fastDocViewSaveEditsAsCopy(documentId: string, targetPath?: string): Promise<FastDocViewSaveCopyResult> {
+  // targetPath: Save As - written there (a file there is replaced: the Save dialog asked)
+  return (await serviceCall<FastDocViewSaveCopyResult>('fastDocViewSaveEditsAsCopy', { documentId, ...(targetPath ? { targetPath } : {}) }))!
 }
 
 /** Spell checking (Windows' own checker, Core SpellCheck): the misspelled words of each text, as UTF-16 offsets. */

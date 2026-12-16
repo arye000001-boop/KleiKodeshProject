@@ -30,6 +30,10 @@ public sealed class UserSpaceFolderIndexState
     public string PdfFailures { get; set; } = "";
     /// <summary>Unix milliseconds of the last complete pass; 0 = the first build has not finished.</summary>
     public long LastPassUtcMs { get; set; }
+    /// <summary>False while the folder's drive (kept by identity) is not connected: its files are hidden, not deleted.</summary>
+    public bool Connected { get; set; } = true;
+    /// <summary>The drive's label, for a folder kept by drive identity ("" otherwise).</summary>
+    public string VolumeLabel { get; set; } = "";
     /// <summary>Full error text of the last failure (open, pass); "" when none.</summary>
     public string Error { get; set; } = "";
     /// <summary>Why leading-* / fuzzy words walk the dictionary instead of the FM sidecar (slower, same hits); "" when it is fine.</summary>
@@ -152,13 +156,15 @@ public sealed class UserSpaceFolderIndexTocPathsResult
     public string[]?[] Paths { get; set; } = [];
 }
 
-/// <summary>A range of an indexed file's blocks (a result row's preview).</summary>
+/// <summary>A range of a result file's blocks (a result row's preview).</summary>
 [MessagePackObject(keyAsPropertyName: true)]
 public sealed class UserSpaceFolderIndexBlocksRequest
 {
     public string Path { get; set; } = "";
     public int From { get; set; }
     public int Count { get; set; }
+    /// <summary>False: a hit of the search without an index; its file is opened directly, not through a folder index.</summary>
+    public bool Indexed { get; set; } = true;
 }
 
 [MessagePackObject(keyAsPropertyName: true)]

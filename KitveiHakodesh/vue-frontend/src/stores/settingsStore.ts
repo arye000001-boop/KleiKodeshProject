@@ -1,11 +1,12 @@
-import { allHostWindows } from '@/composables/detachedWindow/hostWindow'
 import { defineStore } from 'pinia'
 import { computed, nextTick, ref, watch } from 'vue'
 import type { Ref } from 'vue'
-import { lsGet, lsSet, lsDelete, lsKeys } from '@/utils/persistence'
+import { lsGet, lsHas, lsSet, lsDelete, lsKeys } from '@/utils/persistence'
+import { announceSharedChange, onSharedChange } from '@/webview-host/sharedData'
 import { useWorkspaceStore, workspaceDisplayKey } from './workspaceStore'
 import { CLEAN_TEXT } from '@/utils/hebrewTextProcessing'
 import { PUNCTUATION_PRESETS } from '@/utils/punctuationModes'
+import { readingColumnMaxWidth } from './bookFont'
 
 /**
  * Disk names for the settings this store owns. Nothing else reads them.
@@ -55,7 +56,10 @@ const KEYS = {
   SETTINGS_FAST_DOC_VIEW_IGNORE_MARGINS: 'fastDocView.ignoreMargins',
   SETTINGS_PDF_FLAT_PAGES: 'pdf.flatPages',
   SETTINGS_FAST_DOC_VIEW_FLAT_PAGES: 'fastDocView.flatPages',
-  SETTINGS_FAST_DOC_VIEW_FORMAT_BAR: 'fastDocView.formatBar',
+  // the ribbon (was the formatting bar, off by default): a new key so an old saved "off" does not hide it
+  SETTINGS_FAST_DOC_VIEW_FORMAT_BAR: 'fastDocView.ribbon',
+  SETTINGS_FAST_DOC_VIEW_RIBBON_LAYOUT: 'fastDocView.ribbonLayout',
+  SETTINGS_FAST_DOC_VIEW_AUTO_SAVE: 'fastDocView.autoSave',
   SETTINGS_BOOK_FLAT_PAGES: 'text.pagesFlat',
   SETTINGS_COPY_JOIN_LINES: 'copy.joinLines',
   SETTINGS_COPY_SOURCE_POSITION: 'copy.sourcePosition',
@@ -65,6 +69,8 @@ const KEYS = {
   // Full-text search
   SETTINGS_SEARCH_CONTEXT_MARGIN: 'search.contextMargin',
   SETTINGS_SEARCH_SEMANTIC: 'search.semantic',
+  SETTINGS_SEARCH_HEADERS_ONLY: 'search.headersOnly',
+  SETTINGS_SEARCH_OPEN_IN_NEW_TAB: 'search.openInNewTab',
   SETTINGS_SEARCH_MAX_WORD_DISTANCE: 'search.maxWordDistance',
   SETTINGS_SEARCH_REQUIRE_ORDERED: 'search.requireOrdered',
   SETTINGS_SEARCH_EXPAND_KETIV: 'search.expandKetiv',
@@ -129,7 +135,7 @@ const KEYS = {
   SETTINGS_FILE_SEARCH_SORT_ORDER: 'fileSearch.sortOrder',
   SETTINGS_ERROR_REPORT_EMAIL: 'errorReport.senderEmail',
 } as const
-import { getHbLocalFolderFromRegistry, setHbLocalFolderInRegistry, hasNativeChromeTabs } from '@/webview-host/bridge'
+import { getHbLocalFolderFromRegistry, setHbLocalFolderInRegistry, hasAppZoom, hasNativeChromeTabs, setPageZoom } from '@/webview-host/bridge'
 import { wordLinkTargetsForOpenBook } from '@/features/book-view/lines/bookWordLinkTargets'
 import { normalizeCopyFlags } from '@/features/book-view/copyFlagExclusivity'
 import {
@@ -275,6 +281,10 @@ const DEFAULTS = {
   searchContextMarginWords: 30,
   // Search by meaning (Pardes's model and vectors) instead of by words.
   searchSemantic: false,
+  // Search results show only their headers (each row can still be opened on its own).
+  searchHeadersOnly: false,
+  // Desktop app: a plain click on a search result opens a new tab (Ctrl/middle-click: the current tab); false flips the two.
+  searchOpenInNewTab: true,
   // Full-text search options
   searchMaxWordDistance: 10,
   searchRequireOrdered: false,
@@ -294,7 +304,11 @@ const DEFAULTS = {
   pdfFlatPages: false,
   fastDocViewFlatPages: false,
   /** Editing mode (notebooks): the formatting bar under the toolbar is shown. */
-  fastDocViewFormatBar: false,
+  fastDocViewFormatBar: true,
+  /** The notebook ribbon's layout, as Word's: two rows (classic) or one (single line). */
+  fastDocViewRibbonLayout: 'classic' as 'classic' | 'single',
+  /** A .docx of the user's own files is saved by itself while edited (notebooks always are). */
+  fastDocViewAutoSave: false,
   bookFlatPages: false,
   // Join the selected lines into one continuous run of text with NO line break
   // between them (default off = keep one line break per source line on paste).
@@ -355,7 +369,7 @@ const DEFAULTS = {
  * a list of bare names — so a new structural key is preserved automatically as long
  * as it lands under one of these namespaces.
  */
-const PRESERVE_PREFIXES = ['tabs:', 'workspaces.']
+const PRESERVE_PREFIXES = ['tabs:', 'nav-side-panel.tabs:', 'workspaces.']
 // The two accepted notices are answers the user gave once, not preferences.
 const PRESERVE_KEYS = new Set<string>([
   KEYS.SETTINGS_SETUP_DONE,
@@ -444,6 +458,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const addressBarHintDone = ref(false)
   const searchContextMarginWords = ref(DEFAULTS.searchContextMarginWords)
   const searchSemantic = ref(DEFAULTS.searchSemantic)
+  const searchHeadersOnly = ref(DEFAULTS.searchHeadersOnly)
+  const searchOpenInNewTab = ref(DEFAULTS.searchOpenInNewTab)
   const searchMaxWordDistance = ref(DEFAULTS.searchMaxWordDistance)
   const searchRequireOrdered = ref(DEFAULTS.searchRequireOrdered)
   const searchExpandKetiv = ref(DEFAULTS.searchExpandKetiv)
@@ -470,6 +486,8 @@ export const useSettingsStore = defineStore('settings', () => {
   const pdfFlatPages = ref(DEFAULTS.pdfFlatPages)
   const fastDocViewFlatPages = ref(DEFAULTS.fastDocViewFlatPages)
   const fastDocViewFormatBar = ref(DEFAULTS.fastDocViewFormatBar)
+  const fastDocViewRibbonLayout = ref(DEFAULTS.fastDocViewRibbonLayout)
+  const fastDocViewAutoSave = ref(DEFAULTS.fastDocViewAutoSave)
   const bookFlatPages = ref(DEFAULTS.bookFlatPages)
   const copyJoinLines = ref(DEFAULTS.copyJoinLines)
   const copySourcePosition = ref<'end' | 'start' | null>(DEFAULTS.copySourcePosition)
@@ -549,12 +567,56 @@ export const useSettingsStore = defineStore('settings', () => {
     watch(target, (value) => useWorkspaceStore().saveDisplaySetting(name, value))
   }
 
+  /** Every setting stored under a key of its own, and the values just read from storage (by key, as JSON). */
+  const sharedSettings = new Map<string, { target: Ref<unknown>; read: () => unknown }>()
+  const adopted = new Map<string, string>()
+  /** Changed here but refused by a full localStorage: the stored value is the older one, so it is not taken over this one. */
+  const unsaved = new Set<string>()
+
   /** Watch a ref and persist it to localStorage on every change. */
-  function persistSetting<T>(target: Ref<T>, key: string, afterSave?: () => void): void {
+  function persistSetting<T>(target: Ref<T>, key: string, afterSave?: () => void, normalize?: (stored: never) => T | null): void {
+    shareSetting(target, key, normalize)
     watch(target, (value) => {
-      lsSet(key, value)
+      // A value read from storage is not written back: two pages would answer each other for ever.
+      if (adopted.get(key) !== JSON.stringify(value)) {
+        if (lsSet(key, value) === false) unsaved.add(key)
+        else unsaved.delete(key)
+        announceSharedChange('settings')
+      }
+      adopted.delete(key)
       afterSave?.()
     })
+  }
+
+  // ── Settings changed in another page ──────────────────────────────────────
+  // The Word pane and the desktop app share the stored settings: a change in one is taken by the other at once. A workspace's
+  // own display state (persistInWorkspace) is not: a panel opened in the app must not open in Word's narrow pane meanwhile.
+  function shareSetting<T>(target: Ref<T>, key: string, normalize?: (stored: never) => T | null): void {
+    const initial = JSON.stringify(target.value)   // called before init(): the default, which a missing key means (settings reset)
+    const read = () => {
+      const byDefault = JSON.parse(initial) as T
+      if (!lsHas(key)) return byDefault
+      const stored = lsGet<T>(key)
+      return normalize ? normalize(stored as never) ?? byDefault : stored
+    }
+    sharedSettings.set(key, { target: target as Ref<unknown>, read })
+  }
+
+  function adoptStoredSettings(): void {
+    let changed = false
+    for (const [key, { target, read }] of sharedSettings) {
+      if (unsaved.has(key)) continue
+      const stored = read()
+      const json = JSON.stringify(stored)
+      if (json === JSON.stringify(target.value)) continue
+      adopted.set(key, json)
+      target.value = stored
+      changed = true
+    }
+    if (!changed) return
+    repairCopyFlags()
+    applyCSSVariables()
+    void nextTick(() => adopted.clear())   // the watchers have run: nothing stays to swallow a later change
   }
 
   // ── CSS sync ──────────────────────────────────────────────────────────────
@@ -625,21 +687,41 @@ export const useSettingsStore = defineStore('settings', () => {
     style.setProperty('--commentary-font-weight', commentaryFontWeight.value.toString())
     style.setProperty('--commentary-header-font-weight', commentaryHeaderFontWeight.value.toString())
     style.setProperty('--commentary-line-height', commentaryLinePadding.value.toString())
-    style.setProperty('--lines-content-max-width', linesContentMaxWidth.value > 0 ? `${linesContentMaxWidth.value}px` : 'none')
+    style.setProperty('--lines-content-max-width', readingColumnMaxWidth(linesContentMaxWidth.value))
+    // The reading column's width and side padding divide by it: the app zoom scales the text, not its margins.
+    style.setProperty('--app-zoom', hasAppZoom ? appZoom.value.toString() : '1')
     document.documentElement.setAttribute('data-pdf-filters', pdfPageFilters.value ? 'true' : 'false')
     applyPageNumberPlace()
     applyPdfPaperColor()
     applyPdfFlatPages()
-    // The app's zoom, in every window it draws (an extra window's root is #app too).
-    for (const host of allHostWindows()) {
-      const app = host.document.getElementById('app')
-      if (app) app.style.zoom = appZoom.value.toString()
-    }
+    applyAppZoom()
+  }
+
+  let appliedAppZoom: number | null = null
+  /**
+   * The app's zoom: the host sets it as the browser's page zoom, so whatever is drawn outside #app (menus,
+   * dialogs, toasts) scales too. A plain browser has none (hasAppZoom).
+   */
+  function applyAppZoom() {
+    if (appliedAppZoom === appZoom.value) return
+    appliedAppZoom = appZoom.value
+    setPageZoom(appZoom.value)
   }
 
   // ── Init ──────────────────────────────────────────────────────────────────
 
   // Synchronous — all settings are in localStorage
+  function repairCopyFlags() {
+    const repaired = normalizeCopyFlags({
+      copySourcePosition: copySourcePosition.value,
+      copyWithNotes: copyWithNotes.value,
+      copyAsSourceWithQuotation: copyAsSourceWithQuotation.value,
+    })
+    copySourcePosition.value = repaired.copySourcePosition
+    copyWithNotes.value = repaired.copyWithNotes
+    copyAsSourceWithQuotation.value = repaired.copyAsSourceWithQuotation
+  }
+
   function init() {
     // Accepts both the current mode string and the legacy boolean (true → 'yudDaled').
     const storedDivineNameMode = normalizeDivineNameMode(lsGet(KEYS.SETTINGS_CENSOR_DIVINE))
@@ -688,6 +770,8 @@ export const useSettingsStore = defineStore('settings', () => {
     loadSetting(KEYS.SETTINGS_ADDRESS_BAR_HINT_DONE, addressBarHintDone)
     loadSetting(KEYS.SETTINGS_SEARCH_CONTEXT_MARGIN, searchContextMarginWords)
     loadSetting(KEYS.SETTINGS_SEARCH_SEMANTIC, searchSemantic)
+    loadSetting(KEYS.SETTINGS_SEARCH_HEADERS_ONLY, searchHeadersOnly)
+    loadSetting(KEYS.SETTINGS_SEARCH_OPEN_IN_NEW_TAB, searchOpenInNewTab)
     loadSetting(KEYS.SETTINGS_SEARCH_MAX_WORD_DISTANCE, searchMaxWordDistance)
     loadSetting(KEYS.SETTINGS_SEARCH_REQUIRE_ORDERED, searchRequireOrdered)
     loadSetting(KEYS.SETTINGS_SEARCH_EXPAND_KETIV, searchExpandKetiv)
@@ -705,6 +789,8 @@ export const useSettingsStore = defineStore('settings', () => {
     loadSetting(KEYS.SETTINGS_PDF_FLAT_PAGES, pdfFlatPages)
     loadSetting(KEYS.SETTINGS_FAST_DOC_VIEW_FLAT_PAGES, fastDocViewFlatPages)
     loadSetting(KEYS.SETTINGS_FAST_DOC_VIEW_FORMAT_BAR, fastDocViewFormatBar)
+    loadSetting(KEYS.SETTINGS_FAST_DOC_VIEW_RIBBON_LAYOUT, fastDocViewRibbonLayout)
+    loadSetting(KEYS.SETTINGS_FAST_DOC_VIEW_AUTO_SAVE, fastDocViewAutoSave)
     loadSetting(KEYS.SETTINGS_BOOK_FLAT_PAGES, bookFlatPages)
     loadSetting(KEYS.SETTINGS_COPY_JOIN_LINES, copyJoinLines)
     loadSetting(KEYS.SETTINGS_COPY_SOURCE_POSITION, copySourcePosition)
@@ -715,16 +801,7 @@ export const useSettingsStore = defineStore('settings', () => {
     // back verbatim with no validation, so normalize once here — otherwise a saved
     // e.g. {withNotes, sourcePosition:'end'} would drive the copy builder into a
     // self-contradicting state. See copyFlagExclusivity.ts for the rules.
-    {
-      const repaired = normalizeCopyFlags({
-        copySourcePosition: copySourcePosition.value,
-        copyWithNotes: copyWithNotes.value,
-        copyAsSourceWithQuotation: copyAsSourceWithQuotation.value,
-      })
-      copySourcePosition.value = repaired.copySourcePosition
-      copyWithNotes.value = repaired.copyWithNotes
-      copyAsSourceWithQuotation.value = repaired.copyAsSourceWithQuotation
-    }
+    repairCopyFlags()
     loadSetting(KEYS.SETTINGS_HB_LOCAL_FOLDER, hebrewBooksLocalFolder)
     loadSetting(KEYS.SETTINGS_NOTEBOOKS_FOLDER, notebooksFolder)
     loadSetting(KEYS.SETTINGS_HB_STORAGE_CHOSEN, hebrewBooksStorageChosen)
@@ -769,13 +846,20 @@ export const useSettingsStore = defineStore('settings', () => {
     const storedWebsitesView = lsGet<HomeView>(workspaceDisplayKey(KEYS.SETTINGS_WEBSITES_VIEW))
     if (storedWebsitesView === 'list' || storedWebsitesView === 'cards' || storedWebsitesView === 'tiles') websitesView.value = storedWebsitesView
     applyCSSVariables()
+    onSharedChange('settings', adoptStoredSettings, (key) => sharedSettings.has(key))
   }
 
   // ── Persistence watchers ──────────────────────────────────────────────────
 
-  persistSetting(divineNameMode, KEYS.SETTINGS_CENSOR_DIVINE, applyCSSVariables)
-  persistSetting(elokimMode, KEYS.SETTINGS_CENSOR_ELOKIM)
-  persistSetting(otherNamesSelected, KEYS.SETTINGS_CENSOR_OTHER_NAMES)
+  // Answered once for every page (saved by their own actions below): setup, terms and the hint.
+  shareSetting(setupDone, KEYS.SETTINGS_SETUP_DONE)
+  shareSetting(midotDisclaimerAccepted, KEYS.SETTINGS_MIDOT_DISCLAIMER)
+  shareSetting(termsAccepted, KEYS.SETTINGS_TERMS_ACCEPTED)
+  shareSetting(addressBarHintDone, KEYS.SETTINGS_ADDRESS_BAR_HINT_DONE)
+
+  persistSetting(divineNameMode, KEYS.SETTINGS_CENSOR_DIVINE, applyCSSVariables, normalizeDivineNameMode)
+  persistSetting(elokimMode, KEYS.SETTINGS_CENSOR_ELOKIM, undefined, normalizeElokimMode)
+  persistSetting(otherNamesSelected, KEYS.SETTINGS_CENSOR_OTHER_NAMES, undefined, normalizeOtherNamesSelected)
   persistSetting(cleanTextOptions, KEYS.SETTINGS_CLEAN_TEXT_OPTIONS)
   persistSetting(hiddenWordLinkMarkerBookIds, KEYS.SETTINGS_HIDDEN_WORD_LINK_MARKERS, applyCSSVariables)
   persistSetting(headerFont, KEYS.SETTINGS_HEADER_FONT, applyCSSVariables)
@@ -796,7 +880,7 @@ export const useSettingsStore = defineStore('settings', () => {
   persistSetting(appZoom, KEYS.SETTINGS_APP_ZOOM, applyCSSVariables)
   persistSetting(dictionaryZoom, KEYS.SETTINGS_DICTIONARY_ZOOM)
   persistSetting(dictionarySourceFilter, KEYS.SETTINGS_DICTIONARY_SOURCE_FILTER)
-  persistSetting(newTabPage, KEYS.SETTINGS_NEW_TAB_PAGE)
+  persistSetting(newTabPage, KEYS.SETTINGS_NEW_TAB_PAGE, undefined, normalizeNewTabPage)
   persistSetting(pdfPageFilters, KEYS.SETTINGS_PDF_FILTERS)
   persistSetting(htmlPageFilters, KEYS.SETTINGS_HTML_FILTERS)
   persistSetting(pdfPaperColor, KEYS.SETTINGS_PDF_PAPER_COLOR)
@@ -811,6 +895,8 @@ export const useSettingsStore = defineStore('settings', () => {
   persistSetting(defaultAutoSyncCommentary, KEYS.SETTINGS_DEFAULT_AUTO_SYNC_COMMENTARY)
   persistSetting(searchContextMarginWords, KEYS.SETTINGS_SEARCH_CONTEXT_MARGIN)
   persistSetting(searchSemantic, KEYS.SETTINGS_SEARCH_SEMANTIC)
+  persistSetting(searchHeadersOnly, KEYS.SETTINGS_SEARCH_HEADERS_ONLY)
+  persistSetting(searchOpenInNewTab, KEYS.SETTINGS_SEARCH_OPEN_IN_NEW_TAB)
   persistSetting(searchMaxWordDistance, KEYS.SETTINGS_SEARCH_MAX_WORD_DISTANCE)
   persistSetting(searchRequireOrdered, KEYS.SETTINGS_SEARCH_REQUIRE_ORDERED)
   persistSetting(searchExpandKetiv, KEYS.SETTINGS_SEARCH_EXPAND_KETIV)
@@ -828,6 +914,8 @@ export const useSettingsStore = defineStore('settings', () => {
   persistSetting(pdfFlatPages, KEYS.SETTINGS_PDF_FLAT_PAGES, applyPdfFlatPages)
   persistSetting(fastDocViewFlatPages, KEYS.SETTINGS_FAST_DOC_VIEW_FLAT_PAGES)
   persistSetting(fastDocViewFormatBar, KEYS.SETTINGS_FAST_DOC_VIEW_FORMAT_BAR)
+  persistSetting(fastDocViewRibbonLayout, KEYS.SETTINGS_FAST_DOC_VIEW_RIBBON_LAYOUT)
+  persistSetting(fastDocViewAutoSave, KEYS.SETTINGS_FAST_DOC_VIEW_AUTO_SAVE)
   persistSetting(bookFlatPages, KEYS.SETTINGS_BOOK_FLAT_PAGES)
   persistSetting(copyJoinLines, KEYS.SETTINGS_COPY_JOIN_LINES)
   persistSetting(copySourcePosition, KEYS.SETTINGS_COPY_SOURCE_POSITION)
@@ -844,7 +932,7 @@ export const useSettingsStore = defineStore('settings', () => {
   persistSetting(hebrewBooksOcrVariants, KEYS.SETTINGS_HB_OCR_VARIANTS)
   persistSetting(linesContentMaxWidth, KEYS.SETTINGS_LINES_CONTENT_MAX_WIDTH, applyCSSVariables)
   persistSetting(linesLayout, KEYS.SETTINGS_LINES_LAYOUT)
-  persistSetting(pagesTextLayout, KEYS.SETTINGS_PAGES_TEXT_LAYOUT)
+  persistSetting(pagesTextLayout, KEYS.SETTINGS_PAGES_TEXT_LAYOUT, undefined, (stored: Partial<PagesTextLayout> | null) => ({ ...DEFAULTS.pagesTextLayout, ...stored }))
   persistSetting(scrollbarsHidden, KEYS.SETTINGS_SCROLLBARS_HIDDEN)
   persistInWorkspace(toolbarVisible, KEYS.SETTINGS_TOOLBAR)
   persistSetting(toolbarPosition, KEYS.SETTINGS_TOOLBAR_POSITION)
@@ -1028,6 +1116,8 @@ export const useSettingsStore = defineStore('settings', () => {
     defaultAutoSyncCommentary.value = DEFAULTS.defaultAutoSyncCommentary
     searchContextMarginWords.value = DEFAULTS.searchContextMarginWords
     searchSemantic.value = DEFAULTS.searchSemantic
+    searchHeadersOnly.value = DEFAULTS.searchHeadersOnly
+    searchOpenInNewTab.value = DEFAULTS.searchOpenInNewTab
     searchMaxWordDistance.value = DEFAULTS.searchMaxWordDistance
     searchRequireOrdered.value = DEFAULTS.searchRequireOrdered
     searchExpandKetiv.value = DEFAULTS.searchExpandKetiv
@@ -1045,6 +1135,8 @@ export const useSettingsStore = defineStore('settings', () => {
     pdfFlatPages.value = DEFAULTS.pdfFlatPages
     fastDocViewFlatPages.value = DEFAULTS.fastDocViewFlatPages
     fastDocViewFormatBar.value = DEFAULTS.fastDocViewFormatBar
+    fastDocViewRibbonLayout.value = DEFAULTS.fastDocViewRibbonLayout
+    fastDocViewAutoSave.value = DEFAULTS.fastDocViewAutoSave
     bookFlatPages.value = DEFAULTS.bookFlatPages
     copyJoinLines.value = DEFAULTS.copyJoinLines
     copySourcePosition.value = DEFAULTS.copySourcePosition
@@ -1086,6 +1178,7 @@ export const useSettingsStore = defineStore('settings', () => {
     // undone by them re-writing every key we just deleted. Clear once they have run.
     await nextTick()
     clearPersistedSettings()
+    announceSharedChange('settings')
   }
 
   return {
@@ -1096,11 +1189,11 @@ export const useSettingsStore = defineStore('settings', () => {
     showClock,
     dateBarPinned,
     toolbarVisible, toolbarPosition, pdfToolbarPosition,
-    defaultAutoSyncCommentary, setupDone, termsAccepted, midotDisclaimerAccepted, addressBarHintDone, searchContextMarginWords, searchSemantic,
+    defaultAutoSyncCommentary, setupDone, termsAccepted, midotDisclaimerAccepted, addressBarHintDone, searchContextMarginWords, searchSemantic, searchHeadersOnly, searchOpenInNewTab,
     searchMaxWordDistance, searchRequireOrdered, searchExpandKetiv, searchExpandInflections, searchExpandSynonyms, searchWildcardPrefix, searchWildcardSuffix, searchGrammarPrefix, searchGrammarSuffix, searchFuzzy,
     copyStripNikkud, copyStripTeamim, copyStripModernPunctuation, copyCleanFlags,
     fastDocViewIgnoreMargins,
-    pdfFlatPages, fastDocViewFlatPages, fastDocViewFormatBar, bookFlatPages,
+    pdfFlatPages, fastDocViewFlatPages, fastDocViewFormatBar, fastDocViewRibbonLayout, fastDocViewAutoSave, bookFlatPages,
     copyJoinLines,
     copySourcePosition,
     copyWithNotes,

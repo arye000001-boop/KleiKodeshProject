@@ -6,6 +6,7 @@
  * Push events from C# arrive via window.__onWebviewEvent (registered in db.ts).
  */
 
+import { openServiceSetupFailure, type OpenServiceSetupResult } from './openServiceSetupResult'
 import { hasHostBridge, emitWebviewEvent } from './seforimDb'
 import { opensInFastDocView } from '@/utils/fastDocViewFiles'
 import { serviceCall, serviceCallVoid, serviceStream } from './serviceClient'
@@ -192,18 +193,14 @@ export async function pickLocalFile(
       url?: string
       fileName?: string
       filePath?: string
-      error?: string
     }>('pickFile', { initialDir })
-    // An error reply and a cancel both come back as null, and the caller treats null as
-    // "nothing to do" - so a genuine host-side failure looked exactly like the user
-    // pressing Cancel, and the picker not opening had nothing to say for itself. Log it:
-    // cancel stays silent, a failure names itself in the console.
-    if (res.error) {
-      console.error('[bridge] pickFile failed in the host: ' + res.error)
-      return null
-    }
     if (res.cancelled || !res.url) return null
     return { url: res.url, fileName: res.fileName!, filePath: res.filePath! }
+  } catch (err) {
+    // A host failure REJECTS (JsBridge.cs prints it in full as "[host] pickFile failed");
+    // the caller treats null as "nothing to do", so it must not throw. Cancel stays silent.
+    console.error('[bridge] pickFile failed', err)
+    return null
   } finally {
     _pendingPickOpenInNewTab = null
   }
@@ -219,13 +216,13 @@ export async function pickLocalFilePath(options: { pdfOnly?: boolean; dbOnly?: b
     const devOp = options.dbOnly ? 'pickDatabaseFile' : options.pdfOnly ? 'pickLocalPdf' : 'pickLocalFile'
     const res = typeof window.__webviewAction !== 'function'
       ? await serviceCall<{ path?: string; fileName?: string; cancelled?: boolean }>(devOp, options.pdfOnly || options.dbOnly ? {} : { value: '' })
-          .then((r) => ({ filePath: r?.path, fileName: r?.fileName, cancelled: r?.cancelled, error: undefined as string | undefined }))
+          .then((r) => ({ filePath: r?.path, fileName: r?.fileName, cancelled: r?.cancelled }))
       : options.dbOnly
         // The host's database dialog (.db / .sqlite first); pickDbPath only PICKS - the page saves.
-        ? await action<{ path?: string; cancelled?: boolean; error?: string }>('pickDbPath')
-            .then((r) => ({ filePath: r?.path, fileName: undefined as string | undefined, cancelled: r?.cancelled, error: r?.error }))
-        : await action<{ filePath?: string; fileName?: string; cancelled?: boolean; error?: string }>('pickFile', { pickOnly: true, pdfOnly: !!options.pdfOnly })
-    if (res.error) console.error('[bridge] pickFile (pick only) failed in the host: ' + res.error)
+        // A host failure rejects (JsBridge.cs) and lands in the catch below.
+        ? await action<{ path?: string; cancelled?: boolean }>('pickDbPath')
+            .then((r) => ({ filePath: r?.path, fileName: undefined as string | undefined, cancelled: r?.cancelled }))
+        : await action<{ filePath?: string; fileName?: string; cancelled?: boolean }>('pickFile', { pickOnly: true, pdfOnly: !!options.pdfOnly })
     if (!res.filePath || res.cancelled) return null
     const fileName = res.fileName || res.filePath.substring(Math.max(res.filePath.lastIndexOf('\\'), res.filePath.lastIndexOf('/')) + 1)
     return { filePath: res.filePath, fileName }
@@ -301,6 +298,26 @@ export async function revealFileInFolder(filePath: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/**
+ * Where to write a .docx (Save As, a file converted to .docx): the host's Save dialog, opened on `filePath` (C# `pickDocxSavePath`; only asks, writes nothing).
+ * Null when cancelled. Dev has no host dialog: the path is typed.
+ */
+export async function pickDocxSavePath(filePath: string): Promise<string | null> {
+  if (typeof window.__webviewAction !== 'function') return import.meta.env.DEV ? window.prompt('Save as', filePath) : null
+  const reply = await action<{ filePath?: string; error?: string }>('pickDocxSavePath', { filePath })
+  if (reply?.error) throw new Error(reply.error)
+  return reply?.filePath || null
+}
+
+/**
+ * Deletes a notebook's .docx (under the notebooks `folder`): to the Recycle Bin, or for good. Op `deleteNotebookFile`
+ * (desktopOp: the user's own Recycle Bin). Null when deleted, else 'busy' (open in Word), 'noRecycleBin', 'cancelled' or a message.
+ */
+export async function deleteNotebookFile(folder: string, filePath: string, permanent: boolean): Promise<string | null> {
+  const reply = await desktopOp<{ ok?: boolean; error?: string }>('deleteNotebookFile', { folder, filePath, permanent })
+  return reply?.ok ? null : reply?.error || 'no reply'
 }
 
 /**
@@ -806,10 +823,35 @@ export async function globalSearchRows(searchId: string, mask: number, from: num
 }
 
 /** One UserSpace root as the search sees it: a catalog category OR a computer folder. */
-export type UserSpaceSearchRoot = { categoryId?: number; folder?: string }
+/** A user-space folder kept by its drive's identity (any drive but the system drive): found whatever letter the drive has now. */
+export type UserSpaceVolumeRef = { volumeId: string; volumeSerial: number; volumeLabel: string; relativePath: string }
+
+export type UserSpaceSearchRoot = { categoryId?: number; folder?: string; volume?: UserSpaceVolumeRef }
+
+/** Gives the service user-space folders kept by drive identity: it indexes them per drive while connected. Only adds. */
+export async function addUserSpaceVolumeFolders(folders: UserSpaceVolumeRef[]): Promise<void> {
+  await serviceCall('addUserSpaceVolumeFolders', { folders })
+}
+
+/** The user removed a folder kept by drive identity: the service drops it from that drive's index (the last one, the index). */
+export async function removeUserSpaceVolumeFolder(folder: UserSpaceVolumeRef): Promise<void> {
+  await serviceCall('removeUserSpaceVolumeFolder', folder)
+}
+
+/** Each folder kept by drive identity under its drive's current letter; "" while the drive is not connected. */
+export async function resolveUserSpaceVolumeFolders(folders: UserSpaceVolumeRef[]): Promise<string[]> {
+  if (!folders.length) return []
+  const r = await serviceCall<{ paths?: string[] }>('resolveUserSpaceVolumeFolders', { folders })
+  return folders.map((_, i) => r?.paths?.[i] ?? '')
+}
+
+/** A frame at once and one each time drives come or go (plugged in, pulled, given another letter). Abort `signal` to stop. */
+export function userSpaceVolumesStream(signal?: AbortSignal): AsyncGenerator<{ version: number }, void, void> {
+  return serviceStream<{ version: number }>('userSpaceVolumesStream', {}, signal)
+}
 
 /** One `userSpaceSearch` hit: a catalog hit (bookId > 0, tocPath "" for a book title) or a file (filePath). */
-export type UserSpaceSearchHit = { bookId: number; lineIndex: number; tocPath: string; filePath: string; title?: string; displayFolder?: string }
+export type UserSpaceSearchHit = { bookId: number; lineIndex: number; tocPath: string; filePath: string; title?: string; displayFolder?: string; /** A file hit: last modified, Unix ms; 0 = unknown. */ modifiedDate?: number }
 
 /** Result of `userSpaceSearch`. The not-ready fields mean what they mean on CatalogTocSearchResult. */
 export type UserSpaceSearchResult = Omit<CatalogTocSearchResult, 'results'> & { hits: UserSpaceSearchHit[] }
@@ -905,6 +947,8 @@ export type FolderIndexState = {
   lastPassUtcMs: number
   error: string
   fmSidecarProblem: string
+  /** False while the folder's drive is not connected: its files are hidden, not deleted. */
+  connected?: boolean
 }
 export type FolderIndexStatus = { indexes: FolderIndexState[] }
 
@@ -962,8 +1006,8 @@ export async function folderIndexTocPaths(request: { paths: string[]; blocks: nu
   return serviceCall('userSpaceFolderIndexTocPaths', request)
 }
 
-/** A range of an indexed file's blocks, as indexed, and the file's block count (-1 = cannot be read now). */
-export async function folderIndexBlocks(request: { path: string; from: number; count: number }): Promise<{ texts: string[]; blockCount: number }> {
+/** A range of a result file's blocks and the file's block count (-1 = cannot be read now). `indexed` false: read from the file itself. */
+export async function folderIndexBlocks(request: { path: string; from: number; count: number; indexed: boolean }): Promise<{ texts: string[]; blockCount: number }> {
   return serviceCall('userSpaceFolderIndexBlocks', request)
 }
 
@@ -1023,9 +1067,9 @@ export async function userSpaceRootTitles(folders: string[]): Promise<string[]> 
 }
 
 /** Whether file search covers a folder - UserSpace only accepts folders its search can reach. */
-export async function checkUserSpaceFolder(folderPath: string): Promise<{ covered: boolean; reason: UserSpaceFolderReason }> {
-  const r = await serviceCall<{ covered?: boolean; reason?: UserSpaceFolderReason }>('checkUserSpaceFolder', { value: folderPath })
-  return { covered: !!r?.covered, reason: r?.reason ?? '' }
+export async function checkUserSpaceFolder(folderPath: string): Promise<{ covered: boolean; reason: UserSpaceFolderReason; volume: UserSpaceVolumeRef | null }> {
+  const r = await serviceCall<{ covered?: boolean; reason?: UserSpaceFolderReason; volume?: UserSpaceVolumeRef | null }>('checkUserSpaceFolder', { value: folderPath })
+  return { covered: !!r?.covered, reason: r?.reason ?? '', volume: r?.volume ?? null }
 }
 
 /** Result of a book-title search (catalogTitleSearch wire shape, camelCased). The not-ready
@@ -1355,6 +1399,14 @@ export function setTheme(
   }).catch(logged('bridge: setTheme'))
 }
 
+/** The host can zoom the page (desktop app, Word pane). A plain browser has no app zoom: only its own Ctrl+Plus. */
+export const hasAppZoom = hasHostBridge
+
+/** The app zoom, for the host to set as the browser's own page zoom on every window of this page (AppViewerZoom.cs). */
+export function setPageZoom(zoom: number): void {
+  if (hasAppZoom) action('setPageZoom', { zoom }).catch(logged('bridge: setPageZoom'))
+}
+
 // ── Native chrome tabs mirror ────────────────────────────────────────────────
 
 export interface MirroredTab {
@@ -1394,7 +1446,7 @@ export function reportTabDrag(windowKey: string, tabId: string, phase: 'started'
   action('tabDrag', { windowKey, tabId, phase }).catch(logged('bridge: tabDrag'))
 }
 
-/** The strip's tab midpoints (CSS px from the page's left edge, strip order), for tabs dropped onto it from elsewhere. */
+/** The strip's tab midpoints (device px from the page's left edge, strip order), for tabs dropped onto it from elsewhere. */
 export function reportStripLayout(windowKey: string, midpoints: number[], rtl: boolean): void {
   if (!hasNativeChromeTabs) return
   action('stripLayout', { windowKey, midpoints, rtl }).catch(logged('bridge: stripLayout'))
@@ -1552,6 +1604,27 @@ export function cancelLocalFileConversion(sourcePath: string): void {
 }
 
 /**
+ * Converts a Word-readable file to a .docx at `targetPath` through Word (op `convertFileToDocx`, desktopOp: the app's
+ * WordToPdfConverter, or the service in dev); its steps and cancel are the PDF conversion's. Throws when it was not written.
+ */
+export async function convertFileToDocx(filePath: string, targetPath: string): Promise<void> {
+  const reply = await desktopOp<{ ok?: boolean; error?: string }>('convertFileToDocx', { filePath, targetPath })
+  if (!reply?.ok) throw new Error(reply?.error || 'no reply')
+}
+
+/**
+ * The step the running Word -> PDF conversion of `sourcePath` is at: 1 starting Word, 2 opening the
+ * document, 3 preparing it, 4 writing the PDF; 0 when none runs. Word reports no percent of its own.
+ */
+export async function getLocalFileConversionStage(sourcePath: string): Promise<number> {
+  try {
+    return (await desktopOp<{ stage?: number }>('localFileConversionProgress', { filePath: sourcePath }))?.stage ?? 0
+  } catch {
+    return 0
+  }
+}
+
+/**
  * Check which of the supplied book IDs have a {bookId}.pdf in the local folder.
  * Returns the subset of IDs that exist on disk. Batch call — send all visible IDs at once.
  */
@@ -1652,9 +1725,15 @@ export async function pickFolder(title?: string): Promise<string | null> {
       return null
     }
   }
-  const result = await action<{ folderPath?: string; cancelled?: boolean; error?: string }>('pickFolder')
-  if (result.cancelled || result.error || !result.folderPath) return null
-  return result.folderPath
+  try {
+    const result = await action<{ folderPath?: string; cancelled?: boolean }>('pickFolder')
+    if (result?.cancelled || !result?.folderPath) return null
+    return result.folderPath
+  } catch (err) {
+    // A host failure REJECTS (JsBridge.cs prints it in full); callers treat null as "nothing picked".
+    console.error('[bridge] pickFolder failed', err)
+    return null
+  }
 }
 
 export interface LocalFolderListing {
@@ -1665,6 +1744,8 @@ export interface LocalFolderListing {
   /** Hebrew names parallel to folders / files ("" = show the name): Torat Emet folders (Core ToratEmetNames). */
   folderTitles: string[]
   fileTitles: string[]
+  /** Last modified times parallel to files, Unix ms. */
+  fileDates: number[]
   /** Set when the folder could not be read (missing, no access). */
   error?: string
 }
@@ -1676,9 +1757,9 @@ export interface LocalFolderListing {
 export async function listLocalFolder(folderPath: string): Promise<LocalFolderListing> {
   try {
     const r = await serviceCall<Partial<LocalFolderListing>>('listLocalFolder', { value: folderPath })
-    return { folders: r?.folders ?? [], files: r?.files ?? [], folderTitles: r?.folderTitles ?? [], fileTitles: r?.fileTitles ?? [], error: r?.error ?? undefined }
+    return { folders: r?.folders ?? [], files: r?.files ?? [], folderTitles: r?.folderTitles ?? [], fileTitles: r?.fileTitles ?? [], fileDates: r?.fileDates ?? [], error: r?.error ?? undefined }
   } catch (err) {
-    return { folders: [], files: [], folderTitles: [], fileTitles: [], error: err instanceof Error ? err.message : String(err) }
+    return { folders: [], files: [], folderTitles: [], fileTitles: [], fileDates: [], error: err instanceof Error ? err.message : String(err) }
   }
 }
 
@@ -1777,13 +1858,13 @@ async function getServiceStatus(): Promise<{ canInstall: boolean; setupAvailable
  * Windows service (the app itself never asks for admin rights). error: SetupMissing,
  * SetupAlreadyOpen, SetupDeclined or SetupFailed; detail: the host's full reason (path, exception).
  */
-export async function openServiceSetup(): Promise<{ ok: boolean; error?: string; detail?: string }> {
+export async function openServiceSetup(): Promise<OpenServiceSetupResult> {
   try {
-    const reply = await action<{ ok?: boolean; error?: string | null; detail?: string | null }>('openServiceSetup')
-    return { ok: reply?.ok ?? false, error: reply?.error ?? undefined, detail: reply?.detail ?? undefined }
+    await action<{ ok?: boolean }>('openServiceSetup')
+    return { ok: true }
   } catch (error) {
     console.error('[service] openServiceSetup failed:', error)
-    return { ok: false, error: 'SetupFailed', detail: String(error) }
+    return openServiceSetupFailure(error)
   }
 }
 
@@ -1839,8 +1920,13 @@ export async function setFtsIndexFolder(path: string): Promise<FtsIndexFolderInf
 export async function pickDbPath(options: { throwSaveErrors?: boolean } = {}): Promise<string | null> {
   try {
     if (typeof window.__webviewAction === 'function') {
-      const picked = await action<{ path?: string; cancelled?: boolean; error?: string }>('pickDbPath')
-      if (picked?.cancelled || picked?.error || !picked?.path) return null
+      // A host dialog failure REJECTS (JsBridge.cs prints it in full): log it and return null -
+      // only SAVE errors may throw (throwSaveErrors).
+      const picked = await action<{ path?: string; cancelled?: boolean }>('pickDbPath').catch((err: unknown) => {
+        console.error('[bridge] pickDbPath dialog failed:', err)
+        return null
+      })
+      if (picked?.cancelled || !picked?.path) return null
       await setDbPathRetryingWhileUnavailable(picked.path)
       return picked.path
     }
@@ -1869,9 +1955,10 @@ export async function pickDbPath(options: { throwSaveErrors?: boolean } = {}): P
 export async function pickLibraryArchivePath(): Promise<string | null> {
   try {
     const picked = typeof window.__webviewAction === 'function'
-      ? await action<{ path?: string; cancelled?: boolean; error?: string }>('pickLibraryArchive')
+      // Hosted: a host failure REJECTS (JsBridge.cs) and lands in the catch below.
+      ? await action<{ path?: string; cancelled?: boolean; error?: undefined }>('pickLibraryArchive')
       : await serviceCall<{ path?: string; cancelled?: boolean; error?: string }>('pickSeforimLibraryArchive', {})
-    if (picked?.error) console.error('[bridge] pickLibraryArchive failed in the host: ' + picked.error)
+    if (picked?.error) console.error('[bridge] pickSeforimLibraryArchive failed in the service: ' + picked.error)
     if (!picked || picked.cancelled || !picked.path) return null
     return picked.path
   } catch (err) {

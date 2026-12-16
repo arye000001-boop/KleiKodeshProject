@@ -48,7 +48,7 @@ function Start-Watch {
     Register-CimIndicationEvent -Query "SELECT * FROM __InstanceCreationEvent WITHIN 0.2 WHERE TargetInstance ISA 'Win32_Process'" -SourceIdentifier pcl | Out-Null
 }
 function Stop-Watch {
-    Start-Sleep -Milliseconds 800
+    Start-Sleep -Seconds 3   # WMI start events can lag a few seconds
     $events = @(Get-Event -SourceIdentifier pst -ErrorAction SilentlyContinue | ForEach-Object { $_.SourceEventArgs.NewEvent })
     $names = @($events | ForEach-Object { $_.ProcessName })
     $pidName = @{}; foreach ($e in $events) { $pidName[[int]$e.ProcessID] = $e.ProcessName }
@@ -67,8 +67,9 @@ function Stop-Watch {
 }
 function Assert-NoElevation($watch, [string]$what) {
     Check (-not ($watch.Names -contains 'consent.exe')) "$($what): no consent.exe (UAC prompt) appeared"
-    # WMI start events can arrive late: this script's own sc.exe / Start-Service from the step before show up here (pwsh parent).
-    Check (-not ($watch.Parents -match '^sc\.exe<-(?!pwsh|powershell)')) "$($what): setup started no sc.exe (service removal)"
+    # Setup removes the service as cmd.exe /C sc ...: an sc.exe under cmd or setup is setup's. Others are Windows' own
+    # (svchost: Windows Update on a fresh runner) or this script's (pwsh), whose start events can arrive late.
+    Check (-not ($watch.Parents -match '^sc\.exe<-(cmd|KleiKodeshSetup|setup)')) "$($what): setup started no sc.exe (service removal)"
     # The SCM may start the registered service itself (services.exe parent); setup must never start it.
     Check (-not ($watch.Parents -match '^KitveiHakodeshService\.exe<-(?!services\b)')) "$($what): setup never started KitveiHakodeshService.exe (no --install)"
     Check (-not ($watch.Commands -match '--install|sc (stop|delete)')) "$($what): no '--install' / 'sc delete' command line"
@@ -94,6 +95,13 @@ function Invoke-Setup([string]$exe, [string[]]$arguments, [string]$localAppData,
         $log = $link
     }
     $start = (Read-Shared $log); $startLen = if ($start) { $start.Length } else { 0 }
+    # A clean install deletes the old log after its first lines and starts a new one: keep the old
+    # file through a hard link and join both at the end.
+    $realLog = $log; $oldLink = $null
+    if ($arguments -contains '--clean' -and (Test-Path $log)) {
+        $oldLink = "C:\Users\Public\kk-log-$([guid]::NewGuid().ToString('N')).txt"
+        New-Item -ItemType HardLink -Path $oldLink -Target $log | Out-Null
+    }
     $seen = $start
     $sw = [Diagnostics.Stopwatch]::StartNew()
     if ($AsStandardUser) {
@@ -120,6 +128,11 @@ function Invoke-Setup([string]$exe, [string[]]$arguments, [string]$localAppData,
     }
     $now = Read-Shared $log; if ($now) { $seen = $now }
     $added = if ($seen -and $seen.Length -ge $startLen) { $seen.Substring($startLen) } else { $seen }
+    if ($oldLink) {
+        $old = Read-Shared $oldLink
+        $added = "$(if ($old -and $old.Length -ge $startLen) { $old.Substring($startLen) })$(Read-Shared $realLog)"
+        Remove-Item $oldLink -ErrorAction SilentlyContinue
+    }
     $secs = [math]::Round($sw.Elapsed.TotalSeconds, 1)
     Write-Host "  exit code $code after $secs s$(if ($timedOut) { ' (TIMED OUT, killed)' })"
     Write-Host "  --- setup.log (this run) ---"
@@ -245,6 +258,79 @@ $pipeUp = $false; for ($i = 0; $i -lt 60 -and -not $pipeUp; $i++) { $pipeUp = Te
 Check $pipeUp 'service pipe listening'
 Write-Host "  service recovery settings:"; sc.exe qfailure $ServiceName | ForEach-Object { Write-Host "    $_" }
 
+# 3c/3d. Forum reports: setup could not close the app (its hidden page-host window got no WM_CLOSE,
+# users ended it and the service in Task Manager), and a clean install started from the app's updates
+# folder could not delete that folder (it was setup's working directory).
+Add-Type -Namespace KkTest -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+[DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+delegate bool EnumProc(IntPtr h, IntPtr l);
+// Visible top-level windows of the process; close = post WM_CLOSE to each (what the user's X does).
+public static int Visible(uint pid, bool close) {
+    int n = 0;
+    EnumWindows((h, l) => { uint p; GetWindowThreadProcessId(h, out p);
+        if (p == pid && IsWindowVisible(h)) { n++; if (close) PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero); }
+        return true; }, IntPtr.Zero);
+    return n;
+}
+'@
+$InstallDir = Join-Path $env:LOCALAPPDATA 'KleiKodesh'
+function AppExe { Get-ChildItem $InstallDir -Filter *.exe -File | Where-Object { $_.Name -notmatch '^KleiKodesh' } | Select-Object -First 1 }
+function OurProcesses { @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($InstallDir, 'OrdinalIgnoreCase') }) }
+function Show-Processes([string]$when) {
+    $p = OurProcesses
+    Write-Host "  our processes $($when): $(if ($p) { ($p | ForEach-Object { "$($_.Name)($($_.ProcessId), $([KkTest.Win]::Visible([uint32]$_.ProcessId, $false)) visible)" }) -join ', ' } else { 'none' })"
+    $p
+}
+# Starts the app, waits for its window, then closes its visible windows like a user does.
+# Returns true when a process is left with no visible window (the hidden page host).
+function Start-AppThenCloseWindows {
+    $exe = AppExe
+    Write-Host "  app: $($exe.Name)"
+    $app = Start-Process $exe.FullName -PassThru
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 90 -and -not (Get-Process -Name $exe.BaseName -ErrorAction SilentlyContinue | Where-Object { [KkTest.Win]::Visible([uint32]$_.Id, $false) -gt 0 })) { Start-Sleep -Milliseconds 500 }
+    Write-Host "  app window after $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s"
+    Start-Sleep -Seconds 10   # let it settle (service connection, page load)
+    Show-Processes 'with the app open' | Out-Null
+    Get-Process -Name $exe.BaseName -ErrorAction SilentlyContinue | ForEach-Object { [KkTest.Win]::Visible([uint32]$_.Id, $true) | Out-Null }
+    Start-Sleep -Seconds 10
+    $left = @(Show-Processes 'after closing its windows' | Where-Object { $_.Name -eq $exe.Name })
+    $hidden = @($left | Where-Object { [KkTest.Win]::Visible([uint32]$_.ProcessId, $false) -eq 0 })
+    Write-Host "  app processes left with no visible window: $($hidden.Count)"
+    $hidden.Count -gt 0
+}
+
+Section '3c. Admin: silent update while the app is closed but its hidden window still runs'
+$hiddenLeft = Start-AppThenCloseWindows
+Write-Host "  note: hidden app process left after closing its windows: $hiddenLeft (on runners the app exits fully; the close-apps check still runs)"
+$r = Invoke-Setup $NewSetup ($installArgs + '--close-apps') $env:LOCALAPPDATA
+Check (-not $r.TimedOut -and $r.Code -eq 0) "exits with 0 ($($r.Seconds) s, code $($r.Code))"
+Check ($r.Log -notmatch 'Could not close|did not exit: ') 'log: no "could not close"'
+Check ($r.Log -match '(?m)^.*done\s*$') 'log: done'
+Check ((Show-Processes 'after setup').Count -eq 0) 'no app or service process left from the install folder'
+
+Section '3d. Admin: clean install started from the updates folder (as the app starts it), app hidden window running'
+$hiddenLeft = Start-AppThenCloseWindows
+Write-Host "  note: hidden app process running: $hiddenLeft"
+$updates = Join-Path $InstallDir 'KitveiHakodeshService\updates'
+New-Item -ItemType Directory -Force $updates | Out-Null
+$fromUpdates = Join-Path $updates 'KleiKodeshSetup-v99.0.0.exe'
+Copy-Item $NewSetup $fromUpdates -Force
+Push-Location $updates   # Start-Process inherits this working directory, like the app's launch
+try { $r = Invoke-Setup $fromUpdates ($installArgs + '--clean', '--close-apps') $env:LOCALAPPDATA } finally { Pop-Location }
+Check (-not $r.TimedOut -and $r.Code -eq 0) "exits with 0 ($($r.Seconds) s, code $($r.Code))"
+Check ($r.Log -match 'Removing the previous install') 'log: the clean step ran'
+Check ($r.Log -notmatch 'could not be removed') 'log: no "previous install could not be removed"'
+Check ($r.Log -match '(?m)^.*done\s*$') 'log: done'
+Check ((Show-Processes 'after setup').Count -eq 0) 'no app or service process left from the install folder'
+Assert-Installed $env:LOCALAPPDATA 'clean install'
+Check ((ServiceRegistered) -and (ImagePath) -eq $imageBefore) 'service registration kept'
+Start-Service $ServiceName; (Get-Service $ServiceName).WaitForStatus('Running', '00:00:30')
+Check ((Get-Service $ServiceName).Status -eq 'Running') 'service starts after the clean install'
+
 # 4. Standard user silent update while the service is registered (and running).
 Section '4. Standard user silent update while the service is registered'
 Start-Watch
@@ -272,6 +358,19 @@ Check (-not (Test-Path (Join-Path $UserLocal 'KleiKodesh\KitveiHakodeshService\K
 # 6. Silent uninstall, admin (owner of the registered service's exe).
 Section '6. Silent uninstall as admin'
 $copy = Join-Path $env:RUNNER_TEMP 'setup-uninstall.exe'; Copy-Item $NewSetup $copy
+# Word's .NET shadow copies of the add-in (forum report: left after uninstall). Planted like
+# Word leaves them; a foreign one beside them must survive.
+$dl3 = Join-Path $env:LOCALAPPDATA 'assembly\dl3\E2ETEST.AAA\E2ETEST.BBB'
+$planted = @('5ab53057\0ec804fa_7c88dd01\KleiKodesh.DLL', '3f23a2a9\a559236c_b487dd01\KitveiHakodeshLib.DLL') | ForEach-Object { Join-Path $dl3 $_ }
+$foreign = Join-Path $dl3 '11111111\22222222_33333333\SomeoneElse.DLL'
+$installUrl = 'file:///' + ((Join-Path $env:LOCALAPPDATA 'KleiKodesh') -replace '\\', '/')
+foreach ($f in $planted + $foreign) {
+    New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
+    Set-Content $f 'x'
+    # Same shape as .NET writes: UTF-16LE "Name, version, , file:///<path>".
+    $origin = if ($f -eq $foreign) { 'file:///C:/Other/SomeoneElse.DLL' } else { "$installUrl/$(Split-Path $f -Leaf)" }
+    [IO.File]::WriteAllText((Join-Path (Split-Path $f) '__AssemblyInfo__.ini'), "X, 1.0.0.0, , $origin", [Text.Encoding]::Unicode)
+}
 Start-Watch
 $r = Invoke-Setup $copy $uninstallArgs $env:LOCALAPPDATA
 $w = Stop-Watch
@@ -279,6 +378,9 @@ Check (-not $r.TimedOut -and $r.Code -eq 0) "exits with 0 within $TimeoutSec s (
 Assert-NoElevation $w 'admin uninstall'
 Check ($r.Log -match 'silent: service registration left in place') "log: 'silent: service registration left in place'"
 Check ((ServiceRegistered) -and (ImagePath) -eq $imageBefore) 'service registration left in place (points at the removed exe)'
+foreach ($f in $planted) { Check (-not (Test-Path (Split-Path $f))) "shadow copy removed: $(Split-Path $f -Leaf)" }
+Check (Test-Path $foreign) 'foreign shadow copy kept'
+Remove-Item -Recurse -Force (Join-Path $env:LOCALAPPDATA 'assembly\dl3\E2ETEST.AAA') -ErrorAction SilentlyContinue
 
 Write-Host ""
 if ($script:failures) { Write-Host "SILENT INSTALL E2E: $($script:failures) FAILURE(S)"; exit 1 }

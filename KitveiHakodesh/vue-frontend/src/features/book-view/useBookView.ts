@@ -32,7 +32,6 @@ import { usePaneNavigation } from '@/composables/usePaneNavigation'
 import { useToc } from './toc/useBookViewToc'
 import { useLines } from './lines/useBookViewLinesTable'
 import { useStaticCommentaryFilterGroups } from './commentary/useCommentary'
-import { tocChain } from './commentary/tocTitleMatch'
 import { ensureConnectionTypeNamesLoaded } from './commentary/commentaryConnectionTypes'
 import { useBookViewSearch } from './useBookViewSearch'
 import { useCommentaryNavigation } from './commentary/useCommentaryNavigation'
@@ -246,24 +245,20 @@ export function useBookView(
   // the book; with none open it does not follow at all. Read once every panel exists.
   let liveSyncMode = (): CommentarySyncMode => 'off'
 
-  // The reader's place, as the TOC entry of the section scrolled to (or shown by the scanned
-  // PDF) or of the line picked, whichever came last: a panel linked to another book follows
-  // the matching section of it by these titles.
-  const placeTocEntryId = ref<number | undefined>(undefined)
-  watch(activeTocEntryId, (id) => { placeTocEntryId.value = id })
-  watch(commentaryLineId, (id) => {
-    const index = id == null ? null : lines.value.indexOfId(id)
-    const entry = index == null ? null : getActiveTocEntry(index)
-    if (entry) placeTocEntryId.value = entry.id
-  })
-  const hostPlace = computed<readonly string[] | null>(() => {
-    const id = placeTocEntryId.value
+  // The reader's place, as the heading line of the section scrolled to (or shown by the scanned
+  // PDF) or the line picked, whichever came last: a panel linked to another book follows the
+  // matching place of it (the service resolves it: links, citations, TOC).
+  const placeLineId = ref<number | null>(null)
+  watch(activeTocEntryId, (id) => {
     const entry = id == null ? undefined : tocEntries.value.find((e) => e.id === id)
-    return entry ? tocChain(tocEntries.value, entry).map((e) => e.text) : null
+    if (entry?.lineId != null) placeLineId.value = entry.lineId
   })
+  watch(commentaryLineId, (id) => { if (id != null) placeLineId.value = id })
+  const hostLine = computed(() => (bookId != null && placeLineId.value != null ? { bookId, lineId: placeLineId.value } : null))
 
   const sharedCommentaryDeps = {
-    hostPlace: () => hostPlace.value,
+    hostPlace: () => null,
+    hostLine: () => hostLine.value,
     sync: commentarySync,
     liveSyncMode: () => liveSyncMode(),
     headingSectionRange,
@@ -700,6 +695,26 @@ export function useBookView(
     })
   }
 
+  /**
+   * The text's context menu, "commentaries on this paragraph": the commentary panel on this line
+   * (the open one, else the bottom one), at the commentator picked; none picked = the line's list.
+   */
+  function showCommentatorOnLine(lineId: number, commentaryBookId?: number) {
+    const slot = COMMENTARY_SLOTS.find((s) => panels[s].visible.value) ?? 'bottom'
+    const sameLine = panels[slot].visible.value && commentaryLineId.value === lineId
+    panels[slot].visible.value = true
+    if (commentaryBookId != null) panels[slot].pinExplicitly(commentaryBookId)
+    // A new line reloads the list at the pinned commentator; the same line only needs the jump.
+    onLineSelected(lineId, false)
+    if (commentaryBookId != null && sameLine)
+      commentaryViewRefs[slot]()?.scrollToGroup(commentaryBookId, undefined, undefined, 'context-menu')
+  }
+
+  /** The text's context menu, "links": the linked book, at the linked line. */
+  function openLinkedBook(targetBookId: number, lineIndex: number | undefined, title: string) {
+    paneNavigation.openBookTarget({ title, route: '/book-view', bookId: targetBookId, openTocLineIndex: lineIndex })
+  }
+
   // ── Persistence ───────────────────────────────────────────────────────────
 
   /**
@@ -983,6 +998,8 @@ export function useBookView(
     onLinesScrolled, onLinesMoveEnd, onTocSelect, onAltTocSelect,
     onLineSelected, onNavigateSection, navigateToAdjacentTocSection, stepLine,
     openBookTarget,
+    showCommentatorOnLine,
+    openLinkedBook,
     openContentSearch: searchPanel.openContentSearch,
     openCommentarySearch: searchPanel.openCommentarySearch,
     toggleSearch: searchPanel.toggleSearch,

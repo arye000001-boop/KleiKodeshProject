@@ -1240,6 +1240,13 @@ namespace KitveiHakodesh.Core.SeforimDb
             r AS (SELECT li, ROW_NUMBER() OVER (ORDER BY li) - 1 AS pos FROM g)
             SELECT MIN(li), MAX(li), MIN(pos) FROM r GROUP BY li - pos ORDER BY 3";
 
+        /// <summary>Every external link whose target is in the main library (@source): the one whole-table
+        /// read that builds the library's back-link index (SeforimDbLibraryBackLinks.cs).</summary>
+        public const string ExternalLinksToMainLibrary = @"
+            SELECT sourceBookId, sourceLineIndex, targetTitle, targetLineIndex, COALESCE(connectionType, '')
+            FROM external_link
+            WHERE targetSource = @source AND targetLineIndex >= 0 AND targetTitle IS NOT NULL";
+
         /// <summary>The connection types a book's external links have (the book's "has links" flags).</summary>
         public const string ExternalLinkTypesOfBook =
             "SELECT DISTINCT connectionType FROM external_link WHERE sourceBookId = @bookId";
@@ -1896,6 +1903,15 @@ namespace KitveiHakodesh.Core.SeforimDb
                     GROUP BY l.targetBookId, l.sourceBookId";
         }
 
+        /// <summary>How many dependant-type links each other book has into @bookId, declared or not.</summary>
+        internal static string DependantLinkCountsInto(int typeCount) => $@"
+                    SELECT l.sourceBookId, COUNT(*)
+                    FROM link l
+                    WHERE l.targetBookId = @bookId
+                      AND l.connectionTypeId IN ({InPlaceholders("c", typeCount)})
+                      AND l.sourceBookId != l.targetBookId
+                    GROUP BY l.sourceBookId";
+
         internal static string BooksBasedOn(string baseBookIdList) =>
             $"SELECT DISTINCT bookId FROM book_base_text WHERE baseBookId IN ({baseBookIdList}) ORDER BY bookId";
 
@@ -2102,5 +2118,138 @@ namespace KitveiHakodesh.Core.SeforimDb
                 parts.Add($"CASE WHEN typeof({QuoteIdentifier(c)})='text' THEN CAST({QuoteIdentifier(c)} AS BLOB) ELSE {QuoteIdentifier(c)} END");
             return $"SELECT {string.Join(",", parts)} FROM {QuoteIdentifier(table)} ORDER BY {string.Join(",", orderBy.Select(QuoteIdentifier))}";
         }
+
+        // ── Parallel place (SeforimDbParallelPlace.cs): the commentary panel's linked book follows the reader ──
+
+        public const string ParallelProfileTableName = "parallel_profile";
+        public const string ParallelStateTableName = "parallel_state";
+
+        /// <summary>Companion connection: creates the per-book profile tables when missing.</summary>
+        public const string CreateParallelTables = @"
+            CREATE TABLE IF NOT EXISTS parallel_profile (bookId INTEGER PRIMARY KEY, fingerprint TEXT NOT NULL,
+                hasRefs INTEGER NOT NULL, refsOrdered INTEGER NOT NULL, n2IsBaseSeif INTEGER NOT NULL,
+                baseBookId INTEGER, defaultPart TEXT NOT NULL, parts TEXT NOT NULL, simanInTitle INTEGER NOT NULL,
+                numberMap TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS parallel_state (signature TEXT NOT NULL);";
+        public const string DropParallelTables = "DROP TABLE IF EXISTS parallel_profile; DROP TABLE IF EXISTS parallel_state;";
+        public const string StoredParallelSignature = "SELECT signature FROM companion.parallel_state LIMIT 1";
+        public const string ReplaceParallelState = "DELETE FROM parallel_state; INSERT INTO parallel_state (signature) VALUES ($signature)";
+        public const string UpsertParallelProfile = @"
+            INSERT OR REPLACE INTO parallel_profile (bookId, fingerprint, hasRefs, refsOrdered, n2IsBaseSeif, baseBookId, defaultPart, parts, simanInTitle, numberMap)
+            VALUES ($bookId, $fingerprint, $hasRefs, $refsOrdered, $n2, $base, $defaultPart, $parts, $simanInTitle, $numberMap)";
+        public const string StoredParallelProfile =
+            "SELECT fingerprint, hasRefs, refsOrdered, n2IsBaseSeif, baseBookId, defaultPart, parts, simanInTitle, numberMap FROM companion.parallel_profile WHERE bookId = @bookId";
+
+        /// <summary>A book's line count and id total (index only): moves when its lines change.</summary>
+        public const string ParallelBookFingerprint = "SELECT COUNT(*), TOTAL(id), MAX(lineIndex) FROM line WHERE bookId = @bookId";
+
+        /// <summary>A book's last lineIndex (one probe of the (bookId, lineIndex) index).</summary>
+        public const string ParallelBookLastIndex = "SELECT MAX(lineIndex) FROM line WHERE bookId = @bookId";
+
+        /// <summary>Every @step-th line of one book with its citation, in order: the profile's sample
+        /// (a walk of the (bookId, lineIndex) index; rows read only for the sampled lines).</summary>
+        public const string ParallelBookRefSample = @"
+            SELECT id, heRef FROM line
+            WHERE bookId = @bookId AND lineIndex % @step = 0 AND heRef IS NOT NULL ORDER BY lineIndex";
+
+        /// <summary>The first lines with a citation from @fromIndex on (binary-search probe; index range).</summary>
+        public const string ParallelRefsFrom = @"
+            SELECT lineIndex, id, heRef FROM line
+            WHERE bookId = @bookId AND lineIndex >= @fromIndex AND heRef IS NOT NULL
+            ORDER BY lineIndex LIMIT @limit";
+
+        /// <summary>One book's lines in [from, to): index, id and citation.</summary>
+        public const string ParallelLineWindow = @"
+            SELECT lineIndex, id, heRef FROM line
+            WHERE bookId = @bookId AND lineIndex >= @fromIndex AND lineIndex < @toIndex ORDER BY lineIndex";
+
+        public const string ParallelLineById = "SELECT bookId, lineIndex FROM line WHERE id = @id";
+
+        /// <summary>Links between the given lines and any line of book @b, either direction:
+        /// (reader line, other line, its index, type).</summary>
+        public static string ParallelLinksToBook(int count) => $@"
+            SELECT k.readerLine, k.other, o.lineIndex, k.typeId FROM (
+                SELECT sourceLineId AS readerLine, targetLineId AS other, connectionTypeId AS typeId
+                FROM link WHERE sourceLineId IN ({InPlaceholders("p", count)}) AND +targetBookId = @b
+                UNION ALL
+                SELECT targetLineId, sourceLineId, connectionTypeId
+                FROM link WHERE targetLineId IN ({InPlaceholders("p", count)}) AND +sourceBookId = @b
+            ) k JOIN line o ON o.id = k.other";
+
+        public const string ParallelConnectionTypeByName = "SELECT id FROM connection_type WHERE name = @name";
+
+        /// <summary>The book whose COMMENTARY links point at the given (sampled) lines of @bookId most
+        /// (links run base -> commentary; (connectionTypeId, targetLineId) index).</summary>
+        public static string ParallelBaseByLinks(int count) => $@"
+            SELECT sourceBookId FROM link
+            WHERE connectionTypeId = @type AND targetLineId IN ({InPlaceholders("p", count)}) AND +sourceBookId != @bookId
+            GROUP BY sourceBookId ORDER BY COUNT(*) DESC LIMIT 1";
+
+        public const string ParallelDeclaredBases = "SELECT baseBookId FROM book_base_text WHERE bookId = @bookId AND baseBookId != @bookId";
+
+        /// <summary>COMMENTARY links base -> the given (sampled) lines with both citations, for the
+        /// per-book n2 check ((connectionTypeId, targetLineId) index).</summary>
+        public static string ParallelBaseLinkRefs(int count) => $@"
+            SELECT s.heRef, t.heRef FROM link k
+            JOIN line s ON s.id = k.sourceLineId JOIN line t ON t.id = k.targetLineId
+            WHERE k.connectionTypeId = @type AND k.targetLineId IN ({InPlaceholders("p", count)}) AND +k.sourceBookId = @base
+              AND s.heRef IS NOT NULL AND t.heRef IS NOT NULL";
+
+        /// <summary>The TOC heading at or before a line (index walk backward from the line); of several on
+        /// one line the deepest.</summary>
+        public const string ParallelTocHeadingAtOrBefore = @"
+            SELECT e.id FROM line l JOIN tocEntry e ON e.lineId = l.id
+            WHERE l.bookId = @bookId AND l.lineIndex <= @lineIndex
+            ORDER BY l.lineIndex DESC, e.level DESC, e.id DESC LIMIT 1";
+
+        public const string ParallelLineTocEntryId = "SELECT tocEntryId FROM line WHERE id = @id";
+
+        /// <summary>The deepest TOC heading on a line in [@fromIndex, @lineIndex], the last one first.</summary>
+        public const string ParallelTocHeadingInWindow = @"
+            SELECT e.id FROM line l JOIN tocEntry e ON e.lineId = l.id
+            WHERE l.bookId = @bookId AND l.lineIndex BETWEEN @fromIndex AND @lineIndex
+            ORDER BY l.lineIndex DESC, e.level DESC LIMIT 1";
+
+        public const string ParallelTocSection = @"
+            SELECT e.parentId, e.level, tt.text, e.lineId, l.lineIndex FROM tocEntry e
+            JOIN tocText tt ON tt.id = e.textId LEFT JOIN line l ON l.id = e.lineId WHERE e.id = @id";
+
+        /// <summary>Where a TOC section ends: the first heading after its line at its level or above (lines in
+        /// order on (bookId, lineIndex), each line's heading by lineId; stops at the first hit).</summary>
+        public const string ParallelTocSectionEnd = @"
+            SELECT l.lineIndex FROM line l JOIN tocEntry e ON e.lineId = l.id
+            WHERE l.bookId = @bookId AND l.lineIndex > @lineIndex AND e.level <= @level
+            ORDER BY l.lineIndex LIMIT 1";
+
+        public const string ParallelTocEntryById = @"
+            SELECT e.parentId, tt.text FROM tocEntry e JOIN tocText tt ON tt.id = e.textId WHERE e.id = @id";
+
+        /// <summary>Children of one TOC entry (parentId index), with their line.</summary>
+        public const string ParallelTocChildren = @"
+            SELECT e.id, tt.text, e.lineId, l.lineIndex, e.level FROM tocEntry e
+            JOIN tocText tt ON tt.id = e.textId LEFT JOIN line l ON l.id = e.lineId
+            WHERE e.parentId = @parentId";
+
+        /// <summary>The children of one TOC entry whose text is exactly one of two titles, without reading
+        /// the level: tocText by its text index, then tocEntry by (textId, level) narrowed to the book's id
+        /// range (the index ends in the rowid), so only that book's entries of that text are touched.
+        /// LIMIT 3: one row is all the walk takes; more is a tie it settles on the whole level.</summary>
+        public const string ParallelTocChildByText = @"
+            SELECT e.id, tt.text, e.lineId, l.lineIndex, e.level FROM tocText tt
+            JOIN tocEntry e ON e.textId = tt.id LEFT JOIN line l ON l.id = e.lineId
+            WHERE tt.text IN (@text, @clean) AND e.level = @level AND e.id BETWEEN @minId AND @maxId
+              AND +e.parentId = @parentId LIMIT 3";
+
+        /// <summary>A book's first and last TOC entry id (bookId index, one seek each).</summary>
+        public const string ParallelTocIdBounds = @"
+            SELECT (SELECT id FROM tocEntry WHERE bookId = @bookId ORDER BY id LIMIT 1),
+                   (SELECT id FROM tocEntry WHERE bookId = @bookId ORDER BY id DESC LIMIT 1)";
+
+        /// <summary>A book's TOC roots ((level, bookId) index; the unary + keeps the planner off the
+        /// parentId index, whose NULL range holds every book's roots).</summary>
+        public const string ParallelTocRoots = @"
+            SELECT e.id, tt.text, e.lineId, l.lineIndex, e.level FROM tocEntry e
+            JOIN tocText tt ON tt.id = e.textId LEFT JOIN line l ON l.id = e.lineId
+            WHERE e.level = 0 AND e.bookId = @bookId AND +e.parentId IS NULL";
     }
 }

@@ -59,10 +59,19 @@ public sealed class WordDocumentRenderer
         if (_renders.TryGetValue(key, out var cts))
         {
             try { cts.Cancel(); } catch { /* already disposed/cancelled */ }
+            _stages.TryRemove(key, out _);   // a new conversion at once must not show this one's step
             return true;
         }
         return false;
     }
+
+    /// <summary>The step each Word conversion in flight is at, by source path (AotWordConverter.Convert's onStage).</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _stages =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>The step the conversion of <paramref name="sourcePath"/> is at: 1 starting Word, 2 opening the
+    /// document, 4 writing the PDF; 0 when none runs or it waits behind another.</summary>
+    public int StageOf(string sourcePath) => _stages.TryGetValue(NormalizeKey(sourcePath), out int stage) ? stage : 0;
 
     private static string NormalizeKey(string path)
     {
@@ -150,6 +159,27 @@ public sealed class WordDocumentRenderer
         }
     }
 
+    /// <summary>The file written as a .docx to <paramref name="targetPath"/> (one already there is replaced once the new one is
+    /// whole). Only through Word; one conversion at a time, its steps and cancel as a render's.</summary>
+    public async Task ConvertToDocxAsync(string sourcePath, string targetPath, CancellationToken ct)
+    {
+        if (!string.Equals(Path.GetExtension(targetPath), ".docx", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(NormalizeKey(sourcePath), NormalizeKey(targetPath), StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The converted file must be another file, a .docx: " + targetPath);
+        if (WordDisabled) throw new InvalidOperationException("Microsoft Word is not available.");
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        string key = NormalizeKey(sourcePath);
+        _renders[key] = linked;
+        try
+        {
+            await _gate.WaitAsync(linked.Token);
+            try { await ConvertWithWordAsync(sourcePath, targetPath, linked.Token, WordFormatDocx); }
+            finally { _gate.Release(); }
+        }
+        finally { _renders.TryRemove(new KeyValuePair<string, CancellationTokenSource>(key, linked)); }
+    }
+    private const int WordFormatPdf = 17, WordFormatDocx = 12;      // WdSaveFormat
+
     /// <summary>How long a cancelled conversion may take to end (its Word is terminated) before the
     /// queue moves on without it.</summary>
     private static readonly TimeSpan CancelledConversionGrace = TimeSpan.FromSeconds(5);
@@ -157,13 +187,15 @@ public sealed class WordDocumentRenderer
     /// <summary>Word -> PDF off the caller's thread. On cancel: the converter terminates its own
     /// Word, which ends the call within moments; the wait for that is bounded so the next request
     /// is never stuck behind a cancelled one, and a late finish deletes its output.</summary>
-    private async Task ConvertWithWordAsync(string sourcePath, string pdf, CancellationToken cancellation)
+    private async Task ConvertWithWordAsync(string sourcePath, string pdf, CancellationToken cancellation, int saveFormat = WordFormatPdf)
     {
         // Word writes a private file, renamed into the cache only on success: a cancelled or
         // killed conversion never leaves a cut-off PDF under the cache name, and a late finish
         // of an abandoned conversion cannot touch a newer request's output.
-        string partial = Path.ChangeExtension(pdf, "." + Guid.NewGuid().ToString("N") + ".part.pdf");
-        Task conversion = Task.Run(() => AotWordConverter.Convert(sourcePath, partial, cancellation), CancellationToken.None);
+        string partial = Path.ChangeExtension(pdf, "." + Guid.NewGuid().ToString("N") + ".part" + Path.GetExtension(pdf));
+        string key = NormalizeKey(sourcePath);
+        Task conversion = Task.Run(() => AotWordConverter.Convert(sourcePath, partial, cancellation,
+            stage => { if (!cancellation.IsCancellationRequested) _stages[key] = stage; }, saveFormat), CancellationToken.None);
         try
         {
             await conversion.WaitAsync(cancellation);
@@ -182,6 +214,7 @@ public sealed class WordDocumentRenderer
         }
         finally
         {
+            _stages.TryRemove(key, out _);
             TryDelete(partial);
         }
     }

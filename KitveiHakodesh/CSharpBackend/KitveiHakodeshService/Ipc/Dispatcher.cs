@@ -82,7 +82,7 @@ public sealed class Dispatcher(
         "ping" or "getHttpPort" or "registerOwner" or "releaseOwner" or "stopIfUnowned"
         or "getSeforimDbPath" or "getFtsIndexFolder" or "getUpdateStatus"
         or "ftsIndexingStatus" or "catalogTocStatus" or "localFileIndexStatus" or "hbDownloadProgress"
-        or "indexBuildReasons" or "seforimLibraryDownloadStatus" or "pdfCompressStatus";
+        or "indexBuildReasons" or "seforimLibraryDownloadStatus" or "pdfCompressStatus" or "localFileConversionProgress";
 
     public async Task<byte[]> DispatchAsync(byte[] request, CancellationToken ct)
     {
@@ -233,13 +233,25 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.Edit(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewEditArgs>(req.Args))));
                 case "fastDocViewFind":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.Find(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewFindArgs>(req.Args))));
+                case "fastDocViewFindTexts":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.FindTexts(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewFindTextsArgs>(req.Args))));
+                case "fastDocViewFindPlaces":
+                    return RpcResponse.Ok(MsgPack.SerList(fastDocViewDocuments.FindPlaces(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewFindPlacesArgs>(req.Args))));
                 case "fastDocViewParagraphText":
                 {
                     var a = MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewParagraphTextArgs>(req.Args);
-                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.ParagraphText(a.DocumentId, a.Block)));
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.ParagraphText(a.DocumentId, a.Block, a.KeepsCodes)));
                 }
+                case "fastDocViewParagraphLooks":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.ParagraphLooks(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewParagraphLooksArgs>(req.Args))));
+                case "fastDocViewQuickStyles":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.QuickStyles(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewQuickStylesArgs>(req.Args))));
+                case "fastDocViewNoteProperties":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.NoteProperties(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewNotePropertiesArgs>(req.Args))));
                 case "fastDocViewNoteText":
                     return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.NoteText(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewNoteTextArgs>(req.Args))));
+                case "fastDocViewSelectionHtml":
+                    return RpcResponse.Ok(MsgPack.Ser(fastDocViewDocuments.SelectionHtml(MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewSelectionTextArgs>(req.Args))));
                 case "fastDocViewSelectionText":
                 {
                     var a = MsgPack.De<global::KitveiHakodesh.Core.FastDocView.FastDocViewSelectionTextArgs>(req.Args);
@@ -472,6 +484,7 @@ public sealed class Dispatcher(
                         Files = listing.Files,
                         FolderTitles = listing.FolderTitles,
                         FileTitles = listing.FileTitles,
+                        FileDates = listing.FileDates,
                         Error = listing.Error,
                     }));
                 }
@@ -536,6 +549,14 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(revealError is null
                         ? new OkOrErrorResult { Ok = true }
                         : new OkOrErrorResult { Error = revealError }));
+                }
+
+                // Delete a notebook (dev only: the app does it itself, in the user's process) - the rules in Core.
+                case "deleteNotebookFile":
+                {
+                    var a = MsgPack.De<DeleteNotebookFileArgs>(req.Args);
+                    string? deleteError = NotebookFileDeletion.Delete(a.Folder, a.FilePath, a.Permanent);
+                    return RpcResponse.Ok(MsgPack.Ser(new OkOrErrorResult { Ok = deleteError is null, Error = deleteError }));
                 }
 
                 // PDF viewer TOC autosave — the dev-mode equivalent of the hosted "writePdfTail"
@@ -1074,6 +1095,21 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(new HbOkResult { Ok = cancelled }));
                 }
 
+                // A file written as a .docx through Word (the desktop app does this itself; this is the dev page's).
+                case "convertFileToDocx":
+                {
+                    var a = MsgPack.De<ConvertFileToDocxArgs>(req.Args);
+                    await wordConversion.ConvertToDocxAsync(a.FilePath ?? "", a.TargetPath ?? "", ct);
+                    return RpcResponse.Ok(MsgPack.Ser(new HbOkResult { Ok = true }));
+                }
+
+                // Polled by the page while a Word conversion runs: the step it is at.
+                case "localFileConversionProgress":
+                {
+                    var a = MsgPack.De<OpenLocalFileArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(new ConversionProgressResult { Stage = wordConversion.StageOf(a.FilePath ?? "") }));
+                }
+
                 // Restore a persisted HB tab: local/cache only, no download. A hit returns a
                 // handle; a miss returns Redownload=true so the client re-runs triggerHbDownload.
                 case "restoreHbPdf":
@@ -1097,6 +1133,38 @@ public sealed class Dispatcher(
                         TalmudPdfPath = tractate.Path,
                         TalmudPdfDownloadable = tractate.Downloadable,
                     }));
+                }
+
+                // The reverse of the editions list: the text books a PDF is an edition of - the reader's own
+                // attachments, Otzaria's tractate scans, the HebrewBooks map - else the book titled like the PDF.
+                case "getScannedEditionTextBooks":
+                {
+                    var a = MsgPack.De<ScannedEditionTextBooksArgs>(req.Args);
+                    string? path = string.IsNullOrWhiteSpace(a.FilePath) ? null : a.FilePath;
+                    string? hbId = !string.IsNullOrWhiteSpace(a.HbId) ? a.HbId
+                        : path is null ? null : HebrewBooksService.BookIdOfFile(path, HebrewBooksLocalFolder.Resolve(null));
+                    var ids = userSettings.BooksOfEdition(path, hbId);
+                    if (path != null && global::KitveiHakodesh.Core.TalmudPdf.TalmudBavliPdfLocator.IsInScansFolder(path))
+                        foreach (var row in seforim.Queries.GetBookIdByExactTitle(Path.GetFileNameWithoutExtension(path)))
+                            if (string.Equals(global::KitveiHakodesh.Core.TalmudPdf.TalmudBavliPdfLocator.TalmudPdfPathOf(row.Id), path, StringComparison.OrdinalIgnoreCase))
+                                ids.Add(row.Id);
+                    ids.AddRange(hebrewBooks.TextBooksOf(hbId));
+                    // The library's own titles, in this order; a book it no longer has is left out.
+                    var books = ids.Count == 0 ? [] : seforim.Queries.GetBookSummaries(ids.Distinct().ToList())
+                        .ConvertAll(b => new ScannedEditionTextBook { BookId = b.Id, Title = b.Title });
+                    if (books.Count == 0)
+                    {
+                        var names = new List<string>(a.Names ?? []);
+                        // A {id}.pdf in the HebrewBooks folder: its name is a number, its catalog title is the book's.
+                        if (path != null) names.Add(HebrewBooksFileTitles.Titles([path], [false])[0]);
+                        names.RemoveAll(string.IsNullOrWhiteSpace);
+                        int named = names.Count == 0 ? 0 : seforim.Queries.FindBooksByName(
+                            [names.ConvertAll(n => new global::KitveiHakodesh.Core.SeforimDb.BookNameQuery { Title = n })])[0];
+                        if (named != 0)
+                            books = seforim.Queries.GetBookSummaries([named])
+                                .ConvertAll(b => new ScannedEditionTextBook { BookId = b.Id, Title = b.Title, ByName = true });
+                    }
+                    return RpcResponse.Ok(MsgPack.Ser(new ScannedEditionTextBooksResult { Books = books }));
                 }
 
                 case "listUserEditions":
@@ -1368,6 +1436,18 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(new LineIdsByRangeResult { Ids = seforim.Queries.GetLineIds(a.BookId, a.FromIndex, a.ToIndex) }));
                 }
 
+                case "resolveParallelPlace":
+                {
+                    var a = MsgPack.De<ParallelPlaceArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(seforim.Queries.ResolveParallelPlace(a.ReaderBookId, a.ReaderLineId, a.TargetBookId, a.TitlePath)));
+                }
+
+                case "prepareParallelPlace":
+                {
+                    var a = MsgPack.De<ParallelPlacePrepareArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(seforim.Queries.PrepareParallelPlace(a.BookIds ?? new List<int>())));
+                }
+
                 case "getBookMetadata":
                 {
                     var a = MsgPack.De<BookMetadataArgs>(req.Args);
@@ -1565,6 +1645,12 @@ public sealed class Dispatcher(
                     var a = MsgPack.De<global::KitveiHakodesh.Core.SeforimDb.AddAdditionalLibraryArgs>(req.Args);
                     var added = seforim.Queries.AddAdditionalLibrary(a.Path, a.Label);
                     RebuildSearchIndexForLibraries(fts);
+                    // Its links to main books are ready before the user opens one (seconds, in the background).
+                    _ = Task.Run(() =>
+                    {
+                        try { seforim.Queries.PrepareAdditionalLibraryLinks(); }
+                        catch (Exception ex) { logger.LogError(ex, "extra library back-link index build failed"); }
+                    });
                     return RpcResponse.Ok(MsgPack.Ser(added));
                 }
 
@@ -1920,7 +2006,7 @@ public sealed class Dispatcher(
                 case "userSpaceSearch":
                 {
                     var a = MsgPack.De<UserSpaceSearchArgs>(req.Args);
-                    var roots = (a.Roots ?? new()).Select(r => new global::KitveiHakodesh.Core.UserSpace.UserSpaceRoot(r.CategoryId, r.Folder)).ToList();
+                    var roots = (a.Roots ?? new()).Select(r => new global::KitveiHakodesh.Core.UserSpace.UserSpaceRoot(r.CategoryId, r.Folder, r.Volume)).ToList();
                     return RpcResponse.Ok(MsgPack.Ser(await global::KitveiHakodesh.Core.UserSpace.UserSpaceSearch.SearchAsync(
                         a.Query ?? "", roots, catalogToc.Coordinator, locator.Coordinator, ct)));
                 }
@@ -2023,6 +2109,40 @@ public sealed class Dispatcher(
                     return RpcResponse.Ok(MsgPack.Ser(await userSpaceFolderIndexes.UnsearchableFilesAsync(a.Folder ?? "")));
                 }
 
+                // User-space folders kept by drive identity, added (never removed by this call: a page that could not read its list
+                // must not empty the indexes) - their per-volume file indexes (Core LocalVolumeFileIndexes).
+                case "addUserSpaceVolumeFolders":
+                {
+                    var a = MsgPack.De<UserSpaceVolumeFoldersArgs>(req.Args);
+                    var volumes = locator.Coordinator.Volumes;
+                    await Task.Run(() => { volumes.Start(); volumes.AddFolders(a.Folders ?? new()); }, ct);
+                    return RpcResponse.Ok(MsgPack.Ser(new PongResult()));
+                }
+
+                // One user-space folder kept by drive identity, removed by the user.
+                case "removeUserSpaceVolumeFolder":
+                {
+                    var a = MsgPack.De<global::KitveiHakodesh.Core.LocalFiles.LocalVolumeFolder>(req.Args);
+                    var volumes = locator.Coordinator.Volumes;
+                    await Task.Run(() => { volumes.Start(); volumes.RemoveFolder(a); }, ct);
+                    return RpcResponse.Ok(MsgPack.Ser(new PongResult()));
+                }
+
+                // Each folder kept by drive identity under its drive's current letter ("" while the drive is not connected; Core LocalVolumes.Resolve).
+                case "resolveUserSpaceVolumeFolders":
+                {
+                    var a = MsgPack.De<UserSpaceVolumeFoldersArgs>(req.Args);
+                    return RpcResponse.Ok(MsgPack.Ser(new UserSpaceVolumeFoldersResult { Paths = global::KitveiHakodesh.Core.LocalFiles.LocalVolumes.Resolve(a.Folders ?? new()) }));
+                }
+
+                // A page saved something every page shares: the others read it again (SharedDataChanges).
+                case "announceSharedDataChange":
+                {
+                    var a = MsgPack.De<SharedDataChange>(req.Args);
+                    SharedDataChanges.Announce(a.Name ?? "", a.Sender ?? "");
+                    return RpcResponse.Ok(MsgPack.Ser(new PongResult()));
+                }
+
                 case "checkUserSpaceFolder":
                 {
                     var a = MsgPack.De<StringArg>(req.Args);
@@ -2078,8 +2198,18 @@ public sealed class Dispatcher(
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             // Send the failure as a frame so the client console shows the whole exception
-            // instead of a dropped connection. A broken pipe makes that write fail too — ignore.
-            try { await writeFrame(RpcResponse.Err(req!.Op!, ex)); } catch (Exception swallowed) { HandledErrorLog.Report("Dispatcher.TryDispatchStreamAsync", swallowed); }
+            // instead of a dropped connection. When the client has gone (page reload, closed
+            // view: a broken pipe), that write fails too: the stream simply ends - a normal
+            // disconnect, not an error. Any other write failure is still reported.
+            try { await writeFrame(RpcResponse.Err(req!.Op!, ex)); }
+            catch (Exception gone) when (gone is System.IO.IOException or ObjectDisposedException)
+            {
+                // Client disconnected: end the stream quietly - unless the op itself failed for
+                // another reason, which still deserves a trace.
+                if (ex is not System.IO.IOException and not ObjectDisposedException)
+                    HandledErrorLog.Report("Dispatcher.TryDispatchStreamAsync (client gone)", ex);
+            }
+            catch (Exception swallowed) { HandledErrorLog.Report("Dispatcher.TryDispatchStreamAsync", swallowed); }
             return true;
         }
     }
@@ -2138,6 +2268,27 @@ public sealed class Dispatcher(
                 var a = MsgPack.De<UserSpaceFolderIndexSearchArgs>(req.Args);
                 await userSpaceFolderIndexes.SearchAsync(a.Options ?? new(), a.Folders ?? new(),
                     frame => writeFrame(RpcResponse.Ok(MsgPack.Ser(frame))), ct);
+                return true;
+            }
+
+            // Volumes came or went (a drive plugged in, pulled, or given another letter): a frame now and on every change (Core LocalVolumeWatcher).
+            case "userSpaceVolumesStream":
+            {
+                global::KitveiHakodesh.Core.LocalFiles.LocalVolumeWatcher.Start();
+                while (!ct.IsCancellationRequested)
+                {
+                    long version = global::KitveiHakodesh.Core.LocalFiles.LocalVolumeWatcher.Version;
+                    await writeFrame(RpcResponse.Ok(MsgPack.Ser(new UserSpaceVolumesChangedFrame { Version = version })));
+                    try { await global::KitveiHakodesh.Core.LocalFiles.LocalVolumeWatcher.WaitForChangeAsync(version, ct); }
+                    catch (OperationCanceledException) { break; }
+                }
+                return true;
+            }
+
+            // Shared data another page changed: a frame now and one per change, open for the page's life (SharedDataChanges).
+            case "sharedDataChangesStream":
+            {
+                await SharedDataChanges.StreamAsync(change => writeFrame(RpcResponse.Ok(MsgPack.Ser(change))), ct);
                 return true;
             }
 

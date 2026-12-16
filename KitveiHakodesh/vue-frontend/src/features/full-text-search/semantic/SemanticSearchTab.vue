@@ -29,9 +29,12 @@ function mb(bytes: number): string {
   return bytes >= 1 << 30 ? `${(bytes / (1 << 30)).toFixed(2)} GB` : `${Math.round(bytes / (1 << 20))} MB`
 }
 
+const checking = ref(false)
 async function refresh(check = false) {
+  if (check) checking.value = true
   try { status.value = check ? await semanticCheckUpdates() : await semanticStatus() }
   catch (err) { console.error('[SemanticSearchTab] status failed:', err) }
+  finally { if (check) checking.value = false }
 }
 
 const abort = new AbortController()
@@ -54,7 +57,8 @@ async function checkExtraLibraries() {
 }
 
 onMounted(() => {
-  void refresh(true)
+  // Local status first (instant), then the network update check, which can take a minute behind a slow filter.
+  void refresh().then(() => refresh(true))
   void checkExtraLibraries()
   void watchProgress()
 })
@@ -106,9 +110,10 @@ async function deleteSent() {
 
 <template>
   <div class="semantic-tab">
+    <div v-if="checking && !busy" class="dim">{{ t('fullTextSearch.semantic.checking') }}</div>
     <template v-if="status">
       <div v-if="status.unsupported" class="warn">{{ t(`fullTextSearch.semantic.unsupported.${status.unsupported}`) }}</div>
-      <div v-else-if="status.pack.problem" class="warn">{{ status.pack.problem }}</div>
+      <div v-else-if="status.pack.problem" class="warn">{{ status.pack.problemCode ? t(`fullTextSearch.semantic.problem.${status.pack.problemCode}`) : status.pack.problem }}</div>
       <div v-if="hasExtraLibraries && !status.unsupported" class="warn">{{ t('fullTextSearch.semantic.extraLibrariesNote') }}</div>
 
       <!-- Downloading: centered like the HebrewBooks download (PdfReaderPage): status, bar, cancel. -->

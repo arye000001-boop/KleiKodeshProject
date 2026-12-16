@@ -146,6 +146,10 @@
       <DependentUpon>AppViewer.cs</DependentUpon>
       <SubType>UserControl</SubType>
     </Compile>
+    <Compile Include="AppViewerZoom.cs">
+      <DependentUpon>AppViewer.cs</DependentUpon>
+      <SubType>UserControl</SubType>
+    </Compile>
     <Compile Include="AppViewerTheme.cs">
       <DependentUpon>AppViewer.cs</DependentUpon>
       <SubType>UserControl</SubType>
@@ -173,8 +177,18 @@
     <Compile Include="ChromeTabsMirror.cs" />
     <!-- The app window: borderless frame, caption buttons, page-drawn tab strip region, screen docking. -->
     <Compile Include="AppWindow\**\*.cs" />
+    <!-- Windows' own snap for docked windows: the WinSnap library (submodule KitveiHakodesh/WinSnap),
+         its sources linked like Core's (Lib references no SDK-style project). Its type library is
+         written beside the app on first use (WinSnap's fallback; this assembly has no Win32 resource for it). -->
+    <Compile Include="..\..\WinSnap\src\WinSnap\*.cs" Exclude="..\..\WinSnap\src\WinSnap\AssemblyInfo.cs;..\..\WinSnap\src\WinSnap\Exports.cs">
+      <Link>WinSnap\%(Filename)%(Extension)</Link>
+    </Compile>
+    <EmbeddedResource Include="..\..\WinSnap\tlb\winsnap32.tlb" LogicalName="winsnap32.tlb" />
+    <EmbeddedResource Include="..\..\WinSnap\tlb\winsnap64.tlb" LogicalName="winsnap64.tlb" />
     <Compile Include="HostLink.cs" />
     <Compile Include="DailyLearningLink.cs" />
+    <Compile Include="RecentLocationLink.cs" />
+    <Compile Include="TaskbarJumpList.cs" />
     <Compile Include="Diagnostics\EnvironmentDiagnostics.cs" />
     <!-- Host-only helpers that used to live in KitveiHakodesh.Core's net48 leg: the Word COM
          finder + thesaurus (this process shares Word with the VSTO add-in) and the
@@ -197,6 +211,9 @@
     </Compile>
     <Compile Include="..\KitveiHakodesh.Core\LocalFiles\LocalFileOpenRules.cs">
       <Link>Core\LocalFiles\LocalFileOpenRules.cs</Link>
+    </Compile>
+    <Compile Include="..\KitveiHakodesh.Core\LocalFiles\NotebookFileDeletion.cs">
+      <Link>Core\LocalFiles\NotebookFileDeletion.cs</Link>
     </Compile>
     <Compile Include="..\KitveiHakodesh.Core\LocalFiles\PdfFileWriter.cs">
       <Link>Core\LocalFiles\PdfFileWriter.cs</Link>
@@ -225,6 +242,9 @@
     <Compile Include="..\KitveiHakodesh.Core\Updates\UpdateInstallers.cs">
       <Link>Core\Updates\UpdateInstallers.cs</Link>
     </Compile>
+    <Compile Include="..\KitveiHakodesh.Core\Updates\OurReleaseFiles.cs">
+      <Link>Core\Updates\OurReleaseFiles.cs</Link>
+    </Compile>
     <Compile Include="..\KitveiHakodesh.Core\Settings\UserProfile.cs">
       <Link>Core\Settings\UserProfile.cs</Link>
     </Compile>
@@ -238,6 +258,10 @@
       <Link>Core\HebrewBooks\HebrewBooksLocalFolder.cs</Link>
     </Compile>
     <Compile Include="SplashOverlay.cs">
+      <SubType>Component</SubType>
+    </Compile>
+    <Compile Include="SplashBookAnimation.cs" />
+    <Compile Include="SplashStageWindow.cs">
       <SubType>Component</SubType>
     </Compile>
     <Compile Include="Bridge\HostErrorLog.cs" />
@@ -274,6 +298,12 @@
     <None Include="packages.config" />
   </ItemGroup>
   <ItemGroup>
+<EmbeddedResource Include="SplashSayings.txt">
+      <LogicalName>SplashSayings.txt</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="OtzariaLogo.png">
+      <LogicalName>OtzariaLogo.png</LogicalName>
+    </EmbeddedResource>
     <EmbeddedResource Include="..\..\..\KleiKodeshVsto\Resources\KitveiHakodesh.png">
       <Link>KitveiHakodesh.png</Link>
       <LogicalName>KitveiHakodesh.png</LogicalName>

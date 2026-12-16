@@ -9,7 +9,7 @@ The page draws every window: the main one, extra app windows, widget and comment
 - Menus and dialogs: `<Teleport :to="hostWindow.document.body">`, never `to="body"`.
 - Helpers use the element's `ownerDocument` / `defaultView`; app-wide actions `activeHostWindow()` /
   `allHostWindows()`. A frame's `postMessage` reaches its own parent window.
-- New window types go through the same page and `FluentChromeTabs.ScreenDocking` (dock, tile, never overlap).
+- New window types go through the same page and `AppWindow/ScreenDocking` (Windows Snap itself, plus only larger drop zones, a guide and previews; no layout of our own).
 - The page's own window (the main window, `AppViewer.IsPageHost`) never shows in the desktop app: the form is
   hidden, and the page draws every visible window. It is hidden ONLY AFTER its WebView2 exists
   (`Program.Docking.cs` MakePageHost, `AppViewer.CoreInitialized`): the WebView2 control hands its visibility to
@@ -21,6 +21,18 @@ The page draws every window: the main one, extra app windows, widget and comment
   survives it (`PageReloading`, `WatchPageReloads`). Test the Release build 30 s after launch (dev and a fresh
   start hide these problems). `logs/pdf-open.log` (`PdfOpenLog`, `hostDiagLog`) shows what a stuck open is waiting
   on and, after startup, `page window: visibilityState ..., frame after N ms`.
+
+# WebView2 per host: Word panes apart, app windows together (user, 2026-12-14)
+
+- Word add-in: every pane is its OWN WebView2 (AppViewer, `inWord: true`) ON PURPOSE, so a hidden
+  pane can be put to sleep on its own (TrySuspendAsync). Never merge Word panes into one page.
+- Desktop app: the opposite ON PURPOSE - one hidden page host draws every window, so all windows
+  share one page and its resources (see "Every window alike" above).
+- Both still use one CoreWebView2Environment per process (`AppViewer.GetSharedEnv`). Sharing a user
+  data folder between the app and Word needs identical environment options (else 0x8007139F), and
+  a service worker's requests may reach a WebResourceRequested handler of the OTHER process
+  (measured, probe 2026-12-14): a handler must leave a request it can't answer unanswered
+  (no 404), so WebView2 passes it to the next one.
 
 # Dropdowns follow their button (user, 2026-12-13)
 
@@ -35,22 +47,7 @@ the layout moves, it moves with it (live position, e.g. VueUse `useElementBoundi
   nothing and reports success. A "type check clean" that did not come from one of those two commands is not a check.
 - Type check ONLY in the QA step right before a commit (or when the user asks) - never after each small change.
 
-# Notebook editor (FastDocView editing) - DOGMA (user, 2026-12-13)
+# Notebook editor (FastDocView editing)
 
-- Match VS Code in EVERYTHING (buffer, piece tree, undo, find, rendering, viewport, decorations, clipboard...),
-  always verified against VS Code's ACTUAL source (github microsoft/vscode), never from memory. Every editor
-  brief names the VS Code files to read; every report cites them. Nothing overrides this.
-- The ONLY two differences: (1) our docx block/paragraph index instead of VS Code's line index;
-  (2) it is a rich-text editor like MS Word, not a code editor.
-- Edits are local: never rescan/redraw/re-read the whole document. Windowed all the way down.
-- Notebooks + the editor stay DEV-ONLY (`import.meta.env.DEV` gates) until the user says to release them.
-- Never a Divine Name in test, sample or demo text.
-- Roadmap: walk MS Word's ribbon tab by tab, every feature, Home first (clipboard, font, paragraph, styles,
-  editing), then Layout (page setup is everyday = now), Insert, Design, References, Review, View.
-  Everyday authoring first; print, word count, TOC, links, comments, track changes later.
-- In progress: piece tree edit layer (FastDocView branch `piece-tree`, `docs/PIECE-TREE-DESIGN.md`);
-  removes the in-memory body copy and the 8 MB edit limit.
-- Open footnote items (2026-12-13): CI step in FastDocView `docx-package-save.yml` (Word opens saved footnotes
-  without repair) not yet confirmed; QA minors to fix: find/replace over part of a custom mark's text,
-  unanchored `customMarkFollows` regex, `useFastDocViewFindReplace.ts` ~178 should use `blockNoteReferences`;
-  find/Replace All got slower (879 ms / 1.78 s) - measure whether the mark check caused it.
+Before ANY notebook / editor work, READ docs/NOTEBOOK-EDITOR-BRIEF.md first and follow it (VS Code dogma,
+overrides other rules).

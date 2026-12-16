@@ -101,7 +101,8 @@ namespace KitveiHakodeshLib
             // From a local HTML page, or any frame inside one (http://kitvei-pages-<n>, sandboxed with allow-popups):
             // never a window over the app. A web address opens like in the Websites pane (OpenWebLinkLikeWebsitesPane);
             // anything else (its own files, script popups, other app hosts) opens nowhere. Which sources count: IsFromLocalHtmlPage.
-            if (IsFromLocalHtmlPage(e.OriginalSourceFrameInfo?.Source))
+            if (IsFromLocalHtmlPage(e.OriginalSourceFrameInfo?.Source)
+                || (sender != _webView?.CoreWebView2 && IsAppWindowDocument(e.OriginalSourceFrameInfo?.Source)))
             {
                 e.Handled = true;
                 bool web = OpenWebLinkLikeWebsitesPane(e.Uri, e.OriginalSourceFrameInfo?.Name);
@@ -215,23 +216,33 @@ namespace KitveiHakodeshLib
                 RemoveSplashWhenDrawn(waitingSplash, popupView);
 
                 var owner = GetAncestor(Handle, GA_ROOT);
-                if (form.Visible) { } // already on screen (the host showed it at startup)
-                else if (isAppWindow) form.Show(); // a window of its own, like the main one
-                else if (SetPopupOwner != null)
+                Action show = () =>
                 {
-                    SetPopupOwner(form.Handle); // VSTO: owned by the Word window
-                    form.Show();
-                }
-                else if (HostWindowHidden)
-                {
-                    // Its owner would be hidden: a window of its own, on the taskbar.
-                    form.ShowInTaskbar = true;
-                    form.Show();
-                }
-                else if (owner != IntPtr.Zero) form.Show(new OwnerWindow(owner));
-                else form.Show();
+                    if (form.Visible) { } // already on screen (the host showed it at startup)
+                    else if (isAppWindow) form.Show(); // a window of its own, like the main one
+                    else if (SetPopupOwner != null)
+                    {
+                        SetPopupOwner(form.Handle); // VSTO: owned by the Word window
+                        form.Show();
+                    }
+                    else if (HostWindowHidden)
+                    {
+                        // Its owner would be hidden: a window of its own, on the taskbar.
+                        form.ShowInTaskbar = true;
+                        form.Show();
+                    }
+                    else if (owner != IntPtr.Zero) form.Show(new OwnerWindow(owner));
+                    else form.Show();
+                };
+                // Left snapped: snapped again. Not in Word, whose popups belong to the Word window, nor a
+                // window the host is placing itself (a dropped tab's: still unseen).
+                if (!keepsPlace && !hostTitleBar && SetPopupOwner == null && form.Opacity > 0 && name.Length > 0 && x != -1 && y != -1
+                    && TryGetPopupSnap(name, out Rectangle snappedPlace, out Rectangle freePlace))
+                    AppWindow.ScreenDocking.ShowSnapped(form, snappedPlace, freePlace, show);
+                else show();
 
                 await popupView.EnsureCoreWebView2Async(_webView.CoreWebView2.Environment);
+                FollowPageZoom(popupView);
                 if (isAppWindow) ConfigureAppWindowView(popupView.CoreWebView2, form);
                 popupView.CoreWebView2.DocumentTitleChanged += (s, _) =>
                     form.Text = popupView.CoreWebView2.DocumentTitle;
@@ -244,21 +255,20 @@ namespace KitveiHakodeshLib
                 popupView.CoreWebView2.LaunchingExternalUriScheme += OnLaunchingExternalUriScheme;
                 form.FormClosing += (s, _) =>
                 {
-                    if (name.Length == 0 || form.WindowState != FormWindowState.Normal) return;
+                    if (name.Length == 0) return;
+                    bool normal = form.WindowState == FormWindowState.Normal;
+                    Rectangle snapped = Rectangle.Empty, place = form.Bounds;
+                    bool isSnapped = SetPopupOwner == null && !hostTitleBar && AppWindow.ScreenDocking.TryGetSnap(form, out snapped, out place);
+                    AppSettingsRegistry.SetPopupSnap(name, isSnapped ? PlacesText(place, snapped) : "");
+                    if (!isSnapped && !normal) return;
+                    if (!isSnapped) place = form.Bounds;
+                    // The free place, with the size inside its frame (a minimized window has none to measure).
+                    Size size = normal ? place.Size - (form.Size - form.ClientSize) : place.Size;
                     if (pageKeepsBounds)
-                    {
-                        _bridge?.PushEvent(new
-                        {
-                            @event = "popupBounds", name,
-                            x = form.Left, y = form.Top, width = form.ClientSize.Width, height = form.ClientSize.Height,
-                        });
-                        // Also where the host can read it before the page is up: the window it shows
-                        // at startup goes there (TakeWaitingPopupWindow).
-                        AppSettingsRegistry.SetPopupBounds(name, form.Left, form.Top, form.ClientSize.Width, form.ClientSize.Height);
-                    }
-                    else
-                        AppSettingsRegistry.SetPopupBounds(name, form.Left, form.Top,
-                            form.ClientSize.Width, form.ClientSize.Height);
+                        _bridge?.PushEvent(new { @event = "popupBounds", name, x = place.Left, y = place.Top, width = size.Width, height = size.Height });
+                    // With the page's bounds too, where the host can read it before the page is up: the window
+                    // it shows at startup goes there (TakeWaitingPopupWindow).
+                    AppSettingsRegistry.SetPopupBounds(name, place.Left, place.Top, size.Width, size.Height);
                 };
                 form.FormClosed += (s, _) => popupView.Dispose();
                 // A widget's or a commentary panel's window docks like the app's other windows
@@ -327,9 +337,8 @@ namespace KitveiHakodeshLib
         /// The frame that opens a popup is a local HTML page or a frame inside one (see OnNewWindowRequested).
         /// - A kitvei-pages-&lt;n&gt; document: a page, or one of its nested frames (its CSP lets it frame only its own files).
         /// - about:srcdoc: only a page makes those (the app has none).
-        /// - about:blank: a page's script-made child frame, or an app window's own document (the app's windows are
-        ///   about:blank popups). The app opens only web addresses from those (About page links), which go to the
-        ///   system browser under this rule too, so judging every about:blank source this way changes nothing for the app.
+        /// - about:blank: a page's script-made child frame. (An app window's own document is no longer about:blank: the page
+        ///   rewrites it as a standards-mode document, which gives it the page's address - see IsAppWindowDocument.)
         /// blob: and data: sources are NOT pages: a page's CSP (frame-src 'self') never lets it frame them, so they
         /// can only be the app's own frames (PDF viewer, downloads), which keep the usual handling.
         /// </summary>
@@ -340,6 +349,16 @@ namespace KitveiHakodeshLib
             return Uri.TryCreate(source, UriKind.Absolute, out Uri uri)
                 && LocalHtmlPages.SlotOf(uri.Host, LocalHtmlPages.PagesHostPrefix, HtmlPageHostCount) >= 0;
         }
+
+        /// <summary>
+        /// An app window's own document (asked only for a request from an app window's view, never the main view's): the page
+        /// opens its windows as about:blank popups and rewrites each as a standards-mode document (openDetachedWindow.ts), which
+        /// gives it the page's address, http://kitveihakodesh-app/. The app opens only web addresses from those (About page
+        /// links), so they get the local-page handling, as when the window's address was about:blank.
+        /// </summary>
+        internal static bool IsAppWindowDocument(string source) =>
+            Uri.TryCreate(source, UriKind.Absolute, out Uri uri)
+            && uri.Host.Equals("kitveihakodesh-app", StringComparison.OrdinalIgnoreCase);
 
         /// <summary>
         /// An extra app window's view gets what the main view has for the frames inside it:
@@ -443,6 +462,22 @@ namespace KitveiHakodeshLib
             if (_addinIcon != null) return _addinIcon;
             var path = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "KleiKodesh_Main.ico");
             return _addinIcon = System.IO.File.Exists(path) ? new Icon(path) : null;
+        }
+
+        private static string PlacesText(Rectangle free, Rectangle snapped) => string.Join(",",
+            free.X, free.Y, free.Width, free.Height, snapped.X, snapped.Y, snapped.Width, snapped.Height);
+
+        /// <summary>The popup was left snapped: where, and its free place apart from that (as Form.Bounds).</summary>
+        public static bool TryGetPopupSnap(string name, out Rectangle snapped, out Rectangle free)
+        {
+            snapped = free = Rectangle.Empty;
+            string[] parts = AppSettingsRegistry.GetPopupSnap(name).Split(',');
+            var n = new int[8];
+            if (parts.Length != 8) return false;
+            for (int i = 0; i < 8; i++) if (!int.TryParse(parts[i], out n[i])) return false;
+            free = new Rectangle(n[0], n[1], n[2], n[3]);
+            snapped = new Rectangle(n[4], n[5], n[6], n[7]);
+            return free.Width > 0 && free.Height > 0 && snapped.Width > 0 && snapped.Height > 0 && IsOnScreen(free);
         }
 
         // A new app window with nothing saved: a little down and across from this one.

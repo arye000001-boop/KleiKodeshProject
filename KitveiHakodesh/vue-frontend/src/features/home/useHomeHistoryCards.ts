@@ -13,6 +13,7 @@ import type { TabRoute } from '@/stores/tabStore'
 import {
   useFrequentFoldersStore,
   peekFrequentFolders,
+  frequentFoldersRevision,
   isCatalogCategoryEntry,
   type FrequentFolderEntry,
 } from '@/stores/frequentFoldersStore'
@@ -36,6 +37,18 @@ export interface HomeHistoryCardActions {
 /** Routes whose recents entries become home page cards (documents, not searches). */
 const CARD_ROUTES = new Set<TabRoute>(['/book-view', '/pdf-view', '/html-view', '/fast-doc-view', '/web-view'])
 
+/** The home page's document history, most used first (also the taskbar jump list's). */
+export function homeRecentEntries(recentLocations: RecentLocation[]): RecentLocation[] {
+  return sortedByPopularity(recentLocations.filter((l) => CARD_ROUTES.has(l.route)))
+}
+
+/** A history card's title: file titles show without their extension (a tab may carry the file name). */
+export function homeRecentTitle(entry: RecentLocation): string {
+  const title = catalogBookTitle(entry)
+  if (entry.route === '/book-view' || entry.route === '/web-view') return title
+  return title.replace(/(?<=.)\.[A-Za-z0-9]{1,5}$/, '')
+}
+
 /**
  * The history cards: frequently visited folders, then the reader's documents from
  * tabStore.recentLocations - the same list as the address bar dropdown, here ranked
@@ -50,9 +63,7 @@ export function useHomeHistoryCards(actions: HomeHistoryCardActions) {
   const { showRecentlyOpened, showFrequentFolders } = storeToRefs(useSettingsStore())
 
   // Already in memory (any visit after the first): render the cards in the first frame.
-  const recentlyOpenedList = computed(() =>
-    sortedByPopularity(tabStore.recentLocations.filter((l) => CARD_ROUTES.has(l.route))),
-  )
+  const recentlyOpenedList = computed(() => homeRecentEntries(tabStore.recentLocations))
   const frequentFolderList = ref<FrequentFolderEntry[]>(peekFrequentFolders() ?? [])
   const loaded = ref(peekFrequentFolders() !== null)
 
@@ -80,19 +91,12 @@ export function useHomeHistoryCards(actions: HomeHistoryCardActions) {
     return pathDisplay.pathOf(entry.localFilePath, false) || entry.localFilePath || entry.localFileName || ''
   }
 
-  /** File titles show without their extension (a tab may carry the file name). */
-  function cardTitle(entry: RecentLocation): string {
-    const title = catalogBookTitle(entry)
-    if (entry.route === '/book-view' || entry.route === '/web-view') return title
-    return title.replace(/(?<=.)\.[A-Za-z0-9]{1,5}$/, '')
-  }
-
   const recentCards = computed<HomeSuggestionCard[]>(() =>
     visibleRecents.value.map((entry) => {
       const icon = documentIcon(iconKeyForEntry(entry))
       return {
         key: `recent:${entry.id}`,
-        title: cardTitle(entry),
+        title: homeRecentTitle(entry),
         path: recentPath(entry),
         icon: entry.route === '/web-view' && entry.webUrl
           ? () => h(WebsiteFavicon, { url: entry.webUrl! })
@@ -142,6 +146,11 @@ export function useHomeHistoryCards(actions: HomeHistoryCardActions) {
     { immediate: true },
   )
 
+
+  // Another page (Word pane / desktop app) changed the folders.
+  watch(frequentFoldersRevision, () => {
+    void frequentFoldersStore.getList().then((list) => (frequentFolderList.value = list))
+  })
 
   onMounted(() => {
     // Not awaited by the page's focus logic — a cold first IndexedDB read is slow.

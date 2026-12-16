@@ -34,6 +34,8 @@ export interface TabState {
   searchScrollIndex?: number      // virtual scroller item index for scroll restore
   searchScrollOffset?: number     // virtual scroller item offset for scroll restore
   searchSortOrder?: import('@/features/full-text-search/fullTextSearchTypes').FullTextSearchSortOrder // per-tab FTS result sort (absent = the index's own order, the streamed one)
+  /** The user-space search filter's unchecked files/folders/books (UserSpaceSearchPage SavedFilter). */
+  userSpaceSearchFilter?: { files: string[]; folders: string[]; catalog: number[]; books: number[] }
   searchPerWord?: import('@/features/full-text-search/queryWordSyntax').PerWord // per-tab per-word option choices
   htmlViewScrollTop?: number      // scroll position (px) for /html-view tabs (HTML and TXT files)
   fastDocViewZoom?: number        // per-tab zoom level for /fast-doc-view tabs (the document text, as the book view's lines)
@@ -142,6 +144,15 @@ function bookCacheKeyPrefixForTab(wsId: string, tabId: string): string {
  * outgoing tab's async IDB write is guaranteed to have committed first.
  */
 let pendingBookStateSave: Promise<void> | null = null
+
+/**
+ * The id a content search page (user space, HebrewBooks) keeps its `TabState` under. Where every page
+ * opens in the one tab (Word, dev) it is the page's own: one shared record would hand one search page's
+ * sort and scroll to the next. Elsewhere the tab's, which also moves with the tab to another window.
+ */
+export function searchPageStateId(page: 'us' | 'hb', tabId: string, pagesShareTab: boolean): string {
+  return pagesShareTab ? `${page}:${tabId}` : tabId
+}
 
 // ── TabState (per tab) ────────────────────────────────────────────────────────
 
@@ -276,8 +287,19 @@ export function deleteAllStateForTab(tabId: string): void {
   idbTabsDelete(KEYS.tab(wsId, tabId))
   idbTabsDeleteByPrefix(KEYS.tabPrefix(wsId, tabId))
   tabStateCache.delete(KEYS.tab(wsId, tabId))
+  for (const page of ['us', 'hb'] as const) {
+    const key = KEYS.tab(wsId, searchPageStateId(page, tabId, true))
+    idbTabsDelete(key)
+    tabStateCache.delete(key)
+  }
   const prefix = bookCacheKeyPrefixForTab(wsId, tabId)
   for (const key of bookStateCache.keys()) {
     if (key.startsWith(prefix)) bookStateCache.delete(key)
   }
+}
+
+/** Tests only: the in-memory mirrors emptied (a test's book place must not reach the next test). */
+export function resetTabStatePersistenceCachesForTests(): void {
+  bookStateCache.clear()
+  tabStateCache.clear()
 }

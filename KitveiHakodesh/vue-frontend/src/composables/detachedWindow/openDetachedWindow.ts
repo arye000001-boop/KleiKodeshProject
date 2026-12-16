@@ -79,6 +79,14 @@ export function openDetachedWindow(
   if (!popup) return null
 
   const popupDocument = popup.document
+  // about:blank is in quirks mode (no doctype), and quirks mode lays out text differently from the page: a line holding only
+  // inline elements gets no strut, so a Word paragraph with exact line spacing (runs at line-height 0, the strut on the <p>)
+  // drew all its lines on top of each other in every app window but not in a browser tab. Rewrite it as a standards-mode document.
+  if (popupDocument.compatMode !== 'CSS1Compat') {
+    popupDocument.open()
+    popupDocument.write('<!DOCTYPE html><html><head></head><body></body></html>')
+    popupDocument.close()
+  }
   // A reused name hands back the same popup with whatever it held before.
   popupDocument.head.replaceChildren()
   popupDocument.body.replaceChildren()
@@ -94,9 +102,8 @@ export function openDetachedWindow(
 
   // Created by the popup's own document so it is a plain element there.
   const mountElement = popupDocument.createElement('div')
-  // The app's root in this window too: app-wide settings on #app (the zoom) reach it.
+  // The app's root in this window too: app-wide settings on #app reach it.
   mountElement.id = 'app'
-  mountElement.style.zoom = window.document.getElementById('app')?.style.zoom ?? ''
   mountElement.style.cssText =
     'position:fixed;inset:0;display:flex;flex-direction:column;background:var(--bg-primary);color:var(--text-primary)'
   popupDocument.body.appendChild(mountElement)

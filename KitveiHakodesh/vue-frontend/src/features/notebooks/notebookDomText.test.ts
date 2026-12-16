@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
-import { afterEmptyDrawnPart, domText, positionBeforeEmptyDrawnPart } from './notebookDomText'
+import { afterEmptyDrawnPart, alignDrawing, fieldPartsBefore, domOffset, domPosition, domText, lineAround, placeCaret, positionBeforeEmptyDrawnPart, sameCellParagraph } from './notebookDomText'
 
 const root = (html: string) => { const div = document.createElement('div'); div.innerHTML = html; return div }
 
@@ -32,5 +32,118 @@ describe('positionBeforeEmptyDrawnPart', () => {
     const p = block.querySelector('p')!
     expect(positionBeforeEmptyDrawnPart(block, p, 2)).toEqual({ node: p.firstChild, offset: 3 })
     expect(positionBeforeEmptyDrawnPart(block, p.firstChild!, 2)).toBeNull()
+  })
+  it('leaves a caret at a list item\'s start after its label', () => {
+    const block = root('<p><span class="list-marker" contenteditable="false">1.</span><span>אב</span></p>')
+    const text = block.querySelector('p')!.lastChild!.firstChild!
+    expect(positionBeforeEmptyDrawnPart(block, text, 0)).toBeNull()
+    expect(afterEmptyDrawnPart(block, text, 0)).toBe(false)
+  })
+})
+
+describe('a table block', () => {
+  const table = () => root('<table><tbody><tr><td><p>אב</p><p></p></td><td><p><span></span></p></td></tr>'
+    + '<tr><td class="grid-gap"></td><td><h2>ג</h2></td></tr></tbody></table>')
+  const TEXT = 'אב\r\x07\x07ג'
+
+  it('is its cell paragraphs\' texts, marked between paragraphs and between cells', () => {
+    expect(domText(table())).toBe(TEXT)
+    const repeated = root('<table class="paged-repeated-header"><tbody><tr><td><p>ראש</p></td></tr></tbody></table><div><table><tbody><tr><td><p>ראש</p></td></tr></tbody></table></div>')
+    expect(domText(repeated)).toBe('ראש')
+  })
+  it('gives every offset a place that reads back as the same offset, empty paragraphs included', () => {
+    for (let offset = 0; offset <= TEXT.length; offset++) {
+      const block = table()
+      document.body.replaceChildren(block)
+      placeCaret(block, offset)
+      const selection = window.getSelection()!
+      expect(domOffset(block, selection.anchorNode!, selection.anchorOffset)).toBe(offset)
+      expect(domText(block)).toBe(TEXT)
+    }
+  })
+  it('reads a place beside cells as the cell paragraph next to it', () => {
+    const block = table()
+    const cells = [...block.querySelectorAll('td')]
+    expect(domOffset(block, cells[0]!, 0)).toBe(0)
+    expect(domOffset(block, cells[0]!, 1)).toBe(3)
+    expect(domOffset(block, cells[0]!, 2)).toBe(3)
+    expect(domOffset(block, cells[1]!, 0)).toBe(4)
+    expect(domOffset(block, block.querySelectorAll('tr')[1]!, 1)).toBe(5)
+    expect(domOffset(block, block, 1)).toBe(TEXT.length)
+    expect(domPosition(block, 1)).toEqual({ node: block.querySelector('p')!.firstChild, offset: 1 })
+  })
+  it('has each cell paragraph as a line', () => {
+    expect(lineAround(TEXT, 1)).toEqual({ start: 0, end: 2 })
+    expect(lineAround(TEXT, 3)).toEqual({ start: 3, end: 3 })
+    expect(lineAround(TEXT, 6)).toEqual({ start: 5, end: 6 })
+  })
+  it('finds the same cell paragraph in a text read another way', () => {
+    const drawn = 'see link\x07ab\rcd', file = 'see \x07ab\rcd'
+    expect(sameCellParagraph(drawn, file, 2)).toBe(2)
+    expect(sameCellParagraph(drawn, file, 7)).toBe(4)
+    expect(sameCellParagraph(drawn, file, 10)).toBe(6)
+    expect(sameCellParagraph(file, drawn, 8)).toBe(12)
+    expect(sameCellParagraph(drawn, 'a\x07b\x07c', 2)).toBeNull()
+  })
+  it('does not take a drawn part at the end of one cell for one before the next cell\'s start', () => {
+    const block = root('<table><tbody><tr><td><p>א<sup class="note-reference">1</sup></p></td><td><p>ב</p></td></tr></tbody></table>')
+    expect(afterEmptyDrawnPart(block, block.querySelectorAll('p')[1]!.firstChild!, 0)).toBe(false)
+    expect(afterEmptyDrawnPart(block, block.querySelector('p')!, 2)).toBe(true)
+  })
+})
+
+describe('alignDrawing: a drawing whose fields and links read otherwise in the file', () => {
+  const FIELD = '<span data-field="PAGE" contenteditable="false">#</span>'
+  const drawn = (html: string) => { const root = document.createElement('div'); root.innerHTML = html; return root }
+  it('beside a page number its side decides', () => {
+    const root = drawn(`<p>Page ${FIELD} of</p>`)
+    const at = alignDrawing(root, 'Page 3 of')
+    expect([at.placeAt(0, 0), at.placeAt(5, 0), at.placeAt(5, 1), at.placeAt(8, 1)]).toEqual([0, 5, 6, 9])
+    expect(alignDrawing(drawn(`<p>Page ${FIELD}</p>`), 'Page 3').placeAt(5, 0)).toBe(5)
+    expect(alignDrawing(drawn(`<p>Page ${FIELD}</p>`), 'Page 3').placeAt(5, 1)).toBe(6)
+    expect(alignDrawing(drawn(`<p>${FIELD} items</p>`), '3 items').placeAt(0, 1)).toBe(1)
+  })
+  it('two fields in a paragraph: each on its own', () => {
+    const at = alignDrawing(drawn(`<p>Page ${FIELD} of ${FIELD}</p>`), 'Page 3 of 10')
+    expect([at.placeAt(5, 0), at.placeAt(5, 1), at.placeAt(9, 1), at.placeAt(9, 2)]).toEqual([5, 6, 10, 12])
+    const start = alignDrawing(drawn(`<p>${FIELD} of ${FIELD} x</p>`), '3 of 10 x')
+    expect([start.placeAt(0, 0), start.placeAt(0, 1), start.placeAt(6, 2)]).toEqual([0, 1, 9])
+  })
+  it('text that fits in two ways, or not at all, is not known', () => {
+    const twice = alignDrawing(drawn(`<p>a${FIELD}1${FIELD}b</p>`), 'a111b')
+    expect([twice.placeAt(1, 0), twice.placeAt(1, 1), twice.placeAt(3, 2)]).toEqual([1, null, 5])
+    expect(alignDrawing(drawn('<p>old text</p>'), 'new text').placeAt(3, 0)).toBeNull()
+    expect(alignDrawing(drawn(`<p>ab${FIELD}bc</p>`), 'abc').placeAt(2, 0)).toBeNull()
+  })
+  it('a link: its ends, never inside, and told as left', () => {
+    const at = alignDrawing(drawn('<p>see <a href="#x">link</a> now</p>'), 'see  now')
+    expect([at.placeAt(4), at.placeAt(6), at.placeAt(8), at.placeAt(12)]).toEqual([4, null, 4, 8])
+    expect([at.hasLinkIn(0, 8), at.hasLinkIn(0, 4), at.hasLinkIn(8, 12)]).toEqual([true, false, false])
+    // a reference drawn as a link whose result the file counts is no link left out
+    expect(alignDrawing(drawn('<p>see <a href="#x">12</a> now</p>'), 'see 3 now').hasLinkIn(0, 6)).toBe(false)
+  })
+  it('a page number that is a link too (a cross-reference) is a page number', () => {
+    const root = drawn(`<p>see page <a href="#x">${FIELD}</a> now</p>`)
+    const at = alignDrawing(root, 'see page 3 now')
+    expect([at.placeAt(9, 0), at.placeAt(9, 1), at.placeAt(13, 1)]).toEqual([9, 10, 14])
+    expect(at.hasLinkIn(0, 13)).toBe(false)
+    const [before, link, after] = [...root.firstChild!.childNodes]
+    expect([fieldPartsBefore(root, before!, 9), fieldPartsBefore(root, link!, 0), fieldPartsBefore(root, link!, 1), fieldPartsBefore(root, after!, 0)]).toEqual([0, 0, 1, 1])
+    expect(alignDrawing(drawn(`<p>page <a href="#x">${FIELD}</a></p>`), 'page 3').placeAt(5, 1)).toBe(6)
+  })
+  it('a link that ends the paragraph', () => {
+    const at = alignDrawing(drawn('<p>see <a href="#x">link</a></p>'), 'see ')
+    expect([at.placeAt(4), at.placeAt(8), at.hasLinkIn(0, Infinity)]).toEqual([4, 4, true])
+  })
+  it('cells one by one', () => {
+    const root = drawn(`<table><tbody><tr><td><p>ab${FIELD}</p></td><td><p>cd</p></td></tr></tbody></table>`)
+    const at = alignDrawing(root, domText(root).replace('ab', 'ab7'))
+    expect([at.placeAt(2, 0), at.placeAt(2, 1), at.placeAt(3, 1), at.placeAt(5, 1)]).toEqual([2, 3, 4, 6])
+  })
+  it('counts the fields before a drawn place, inside one past its start', () => {
+    const root = drawn(`<p>Page ${FIELD} of</p>`)
+    const [before, field, after] = [...root.firstChild!.childNodes]
+    const counts = [[before!, 5], [field!.firstChild!, 0], [field!.firstChild!, 1], [after!, 0], [root.firstChild!, 1], [root.firstChild!, 2]] as const
+    expect(counts.map(([node, offset]) => fieldPartsBefore(root, node, offset))).toEqual([0, 0, 1, 1, 0, 1])
   })
 })
