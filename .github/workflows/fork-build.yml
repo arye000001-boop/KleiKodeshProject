@@ -62,7 +62,7 @@ jobs:
       run: |-
         $ErrorActionPreference = 'Stop'
         Set-Content -Encoding utf8 notes.md "Unofficial modified build of KleiKodesh v11.2.1 with the unreleased notebooks opened (upstream commit d7f83b9a019e08bf90b3856afc3a545e29548fce plus 3 UI changes). Based on Klei Kodesh — https://kleikodesh.github.io/`n`nPortable: KitveiHakodeshPortable-v11.2.1.zip. Files are not signed by the official project."
-        gh release create v11.2.1-notebooks Build/releases/KitveiHakodeshPortable-v11.2.1.zip smoke.png --target $env:GITHUB_d7f83b9a019e08bf90b3856afc3a545e29548fce --title "KleiKodesh v11.2.1 - notebooks open" --notes-file notes.md --latest
+        gh release create v11.2.1-notebooks Build/releases/KitveiHakodeshPortable-v11.2.1.zip smoke.png --target ${{ github.sha }} --title "KleiKodesh v11.2.1 - notebooks open" --notes-file notes.md --latest
         if ($LASTEXITCODE) { throw 'publish failed' }
     - name: Test install
       shell: pwsh
