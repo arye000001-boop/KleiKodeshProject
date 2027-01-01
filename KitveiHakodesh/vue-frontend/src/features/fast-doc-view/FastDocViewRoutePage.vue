@@ -19,7 +19,7 @@ const paneNavigation = usePaneNavigation()
 const tabId = paneNavigation.activeTabId
 // Read once: AppPageView keys this page by tab and file, so another file remounts it.
 const filePath = paneNavigation.activeTab.localFilePath ?? null
-const canToggle = (import.meta.env.DEV || import.meta.env.VITE_KH_TEST_HOOKS === '1') && !!filePath
+const canToggle = !!filePath
 const title = filePath?.replace(/^.*[\\/]/, '').replace(/\.docx$/i, '') ?? ''
 /** The .docx to edit; null for any other file. */
 const location: NotebookLocation | null = canToggle && /\.docx$/i.test(filePath!) ? { folder: '', categoryPath: [], title, filePath: filePath! } : null

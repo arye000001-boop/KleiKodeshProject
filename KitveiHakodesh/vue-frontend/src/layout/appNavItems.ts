@@ -48,7 +48,7 @@ const ALL_NAV_ITEMS: AppNavItem[] = [
   navItem('אזור אישי', 'userSpace', 'Alt+6'),
   navItem('חיפוש תוכן בקבצים אישיים', 'userSpaceSearch', 'Alt+7'),
   // Notebooks: dev build only until they are ready (user, 2026-12-14: shown again in dev).
-  ...(import.meta.env.DEV ? [navItem('מחברות', 'notebooks', '')] : []),
+  navItem('מחברות', 'notebooks', ''),
   // Dictionary, calendar and halachic units are not destinations any more: they are
   // widgets (features/widgets) and open from the title bar's widgets & tools menu.
   navItem('אתרים ותוספים', 'websites', 'Alt+9'),

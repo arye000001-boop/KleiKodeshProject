@@ -1,0 +1,103 @@
+name: Fork build
+'on':
+  push:
+    branches:
+    - notebooks-open
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      GH_REPO: ${{ github.repository }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+        ref: ${{ github.sha }}
+    - uses: actions/checkout@v7
+      with:
+        repository: KleiKodesh/hebrew-typing-tutor
+        path: hebrew-typing-tutor
+    - uses: microsoft/setup-msbuild@v3
+    - name: Install VSTO runtime
+      run: choco install vstor2010 -y --no-progress
+    - name: Dicta API key
+      shell: pwsh
+      env:
+        DICTA_API: ${{ secrets.DICTA_API }}
+      run: ./Build/seal-dicta-key.ps1
+    - name: Empty HebrewBooks mirror config (no private keys in a fork)
+      shell: pwsh
+      run: ./Build/seal-hb-mirror.ps1 -Json '{}'
+    - name: Build
+      shell: pwsh
+      run: ./Build/build.ps1 -Version '11.2.1' 2>&1 | Tee-Object -FilePath build.log
+    - name: Smoke test portable
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $dir = Join-Path $env:RUNNER_TEMP 'smoke'
+        Expand-Archive Build/releases/KitveiHakodeshPortable-v11.2.1.zip $dir -Force
+        $exe = Get-ChildItem $dir -Filter *.exe | Sort-Object Length -Descending | Select-Object -First 1
+        $p = Start-Process $exe.FullName -WorkingDirectory $dir -PassThru
+        Start-Sleep 60
+        if ($p.HasExited) { throw "the portable app exited with code $($p.ExitCode)" }
+        $p.Refresh()
+        Write-Host "::notice::running: $($exe.Name), responding=$($p.Responding)"
+        try {
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\smoke.png")
+        } catch { Write-Host "::warning::screenshot failed: $_" }
+        if (-not $p.Responding) { throw 'the portable app is not responding' }
+        Stop-Process -Id $p.Id -Force
+    - name: Publish portable
+      shell: pwsh
+      env: &id001
+        GH_TOKEN: ${{ github.token }}
+      run: |-
+        $ErrorActionPreference = 'Stop'
+        Set-Content -Encoding utf8 notes.md "Unofficial modified build of KleiKodesh v11.2.1 with the unreleased notebooks opened (upstream commit d7f83b9a019e08bf90b3856afc3a545e29548fce plus 3 UI changes). Based on Klei Kodesh — https://kleikodesh.github.io/`n`nPortable: KitveiHakodeshPortable-v11.2.1.zip. Files are not signed by the official project."
+        gh release create v11.2.1-notebooks Build/releases/KitveiHakodeshPortable-v11.2.1.zip smoke.png --target $env:GITHUB_d7f83b9a019e08bf90b3856afc3a545e29548fce --title "KleiKodesh v11.2.1 - notebooks open" --notes-file notes.md --latest
+        if ($LASTEXITCODE) { throw 'publish failed' }
+    - name: Test install
+      shell: pwsh
+      run: |
+        $setup = Get-ChildItem Build/releases -Filter 'KleiKodeshSetup-*.exe' | Select-Object -First 1
+        $sandbox = Join-Path $env:RUNNER_TEMP 'setup-sandbox'
+        $p = Start-Process $setup.FullName -ArgumentList '--silent', '--sandbox', $sandbox, '--lang', 'en' -PassThru -Wait
+        Write-Host "setup $($setup.Name) ($([math]::Round($setup.Length / 1MB, 1)) MB) exit code $($p.ExitCode)"
+        Get-Content (Join-Path $sandbox 'Install/setup.log') -ErrorAction SilentlyContinue
+        $install = Join-Path $sandbox 'Install'
+        $files = @(Get-ChildItem $install -Recurse -File -ErrorAction SilentlyContinue)
+        Write-Host "installed files: $($files.Count)"
+        $required = 'KleiKodesh.vsto', 'WordPatches32.dll', 'WordPatches64.dll', 'KitveiHakodeshService/KitveiHakodeshService.exe', 'KitveiHakodeshService/seforim_search_native.dll', 'KitveiHakodeshService/pdfium.dll', 'KitveiHakodeshService/onnxruntime.dll', 'KitveiHakodeshService/vcruntime140.dll', 'KitveiHakodeshService/vcruntime140_1.dll', 'KitveiHakodeshService/msvcp140.dll', 'KitveiHakodeshService/vcomp140.dll', 'KitveiHakodesh/pdfjs-dist-res/build/pdf.worker.min.mjs', 'TypingTutor/index.html'   # the folder indexes: native search engine (+ the Visual C++ runtime it ships with) and PDF text (PDFium); semantic search's query model runtime
+        $missing = $required | Where-Object { -not (Test-Path (Join-Path $install $_)) }
+        Get-ChildItem (Join-Path $sandbox 'StartMenu') -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "start menu: $($_.Name)" }
+        if ($p.ExitCode -ne 0 -or $missing) { throw "test install failed; missing: $($missing -join ', ')" }
+    - name: Native DLLs ship their runtime
+      shell: pwsh
+      run: |
+        $zip = Get-ChildItem Build/releases -Filter 'KitveiHakodeshPortable-*.zip' | Select-Object -First 1
+        $portable = Join-Path $env:RUNNER_TEMP 'portable-check'
+        Expand-Archive $zip.FullName $portable -Force
+        python -I -X utf8 .github/scripts/check_native_imports.py (Join-Path $env:RUNNER_TEMP 'setup-sandbox/Install') $portable
+        if ($LASTEXITCODE -ne 0) { throw 'a native file imports a DLL that is neither Windows nor shipped beside it' }
+    - name: Upload setup
+      shell: pwsh
+      env: *id001
+      run: |-
+        $ErrorActionPreference = 'Stop'
+        $a = @('Build/releases/KleiKodeshSetup-v11.2.1.exe','Build/releases/KitveiHakodeshPortable-v11.2.1.zip')
+        $sums = ($a | ForEach-Object { "$((Get-FileHash $_).Hash.ToLowerInvariant())  $(Split-Path -Leaf $_)" }) -join "`n"
+        [IO.File]::WriteAllText("$PWD/SHA256SUMS", $sums + "`n")
+        gh release upload v11.2.1-notebooks $a[0] SHA256SUMS
+        if ($LASTEXITCODE) { throw 'upload failed' }
+    - name: Report errors
+      if: failure()
+      shell: pwsh
+      run: if (Test-Path build.log) { $t = (Select-String build.log -Pattern 'error [A-Z]+\d+|error:|FAILED|Exception' | Select-Object -First 20 | ForEach-Object Line) -join '%0A'; Write-Host "::error::$t" }
